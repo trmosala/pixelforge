@@ -132,7 +132,17 @@ fn compare_generated_frames() -> TestResult {
         let mut count = 0;
         while !data.is_empty() {
             let size = u32::from_be_bytes(data[..4].try_into()?) as usize;
-            let mut frame = decoder.decode(data.split_off(..size).ok_or("packet size")?)?;
+            let packet = data.split_off(..size).ok_or("packet size")?;
+            let mut frame = match decoder.decode(packet) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let rejected = path.with_extension(format!("frame-{count}.prores"));
+                    std::fs::write(&rejected, packet)?;
+                    return Err(
+                        format!("{path:?} frame {count}: {error}; packet at {rejected:?}").into(),
+                    );
+                }
+            };
             let max = (1u32 << frame.bit_depth()) - 1;
             let samples = decoder.download(&mut frame)?;
             for (p, (plane, info)) in samples.iter().zip(frame.planes()).enumerate() {
