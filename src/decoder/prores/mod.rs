@@ -27,6 +27,7 @@ pub enum ProResError {
 
 mod commands;
 mod pipeline;
+mod profile;
 mod readback;
 mod resources;
 use crate::{
@@ -81,6 +82,7 @@ impl ProResFrame {
 /// Entropy errors reported by the shader discard the entire picture.
 pub struct ProResDecoder {
     gpu: Pipeline,
+    profile: Option<profile::Profile>,
     transfer: Commands,
 }
 
@@ -92,12 +94,16 @@ impl ProResDecoder {
                 context.transfer_queue_family(),
                 context.transfer_queue(),
             )?,
+            profile: profile::Profile::new(&context)?,
             gpu: Pipeline::new(context)?,
         })
     }
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<ProResFrame> {
+        let stamp = || self.profile.as_ref().map(|_| std::time::Instant::now());
+        let start = stamp();
         let pic = Picture::parse(packet)?;
+        let parsed = stamp();
         let ctx = &self.gpu.commands.ctx;
         let limit = ctx.device_properties().limits;
         if pic.width.max(pic.height) > limit.max_image_dimension2_d
@@ -135,6 +141,7 @@ impl ProResDecoder {
             )?);
         }
 
+        let allocated = stamp();
         self.gpu.commands.begin()?;
         let d = ctx.device();
         let cmd = self.gpu.commands.cmd;
@@ -152,6 +159,9 @@ impl ProResDecoder {
                 )
             })
             .collect();
+        if let Some(p) = &self.profile {
+            p.stamp(cmd, 0);
+        }
         data.record_upload(cmd, &pic.words);
         metadata.record_upload(cmd, &pic.metadata);
         unsafe {
@@ -169,6 +179,9 @@ impl ProResDecoder {
                 &initial,
             );
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gpu.pipeline);
+        }
+        if let Some(p) = &self.profile {
+            p.stamp(cmd, 1);
         }
         for (i, plane) in planes.iter().enumerate() {
             let set = self.gpu.sets[i];
@@ -233,6 +246,9 @@ impl ProResDecoder {
                 );
             }
         }
+        if let Some(p) = &self.profile {
+            p.stamp(cmd, 2);
+        }
         unsafe {
             let visible = vk::MemoryBarrier::default()
                 .src_access_mask(access)
@@ -260,7 +276,13 @@ impl ProResDecoder {
                 &[],
             );
         }
+        let recorded = stamp();
         let ready = self.gpu.commands.finish(None)?;
+        if let (Some(p), Some(a), Some(b), Some(c), Some(d)) =
+            (&self.profile, start, parsed, allocated, recorded)
+        {
+            p.log([a, b, c, d, std::time::Instant::now()])?;
+        }
         let err = host_status.mapped(|ptr| unsafe { ptr.read() })?;
         if err != u32::MAX {
             return Err(ProResError::Entropy {
