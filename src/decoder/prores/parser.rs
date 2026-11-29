@@ -1,0 +1,168 @@
+//! Byte-oriented syntax, RDD 36 sections 5 and 6. Reserved fields are ignored.
+
+use super::ProResError::{self, *};
+
+type Result<T> = std::result::Result<T, ProResError>;
+
+/// Limit both upload allocation and per-frame work for untrusted input.
+pub const MAX_FRAME_BYTES: usize = 64 << 20;
+const MAX_DIMENSION: u32 = 8192;
+const MAX_PIXELS: u32 = 4096 * 4320;
+
+pub(super) struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub chroma: u8,
+    pub alpha: u8,
+    pub columns: u32,
+    // Two raster-order matrices, then one 12-word descriptor per slice.
+    pub metadata: Vec<u32>,
+    // Independent MSB-first word streams, zero-padded within each component.
+    pub words: Vec<u32>,
+}
+
+fn take<'a>(data: &mut &'a [u8], count: usize, field: &'static str) -> Result<&'a [u8]> {
+    data.split_off(..count).ok_or(Syntax(field))
+}
+
+fn be16(data: &[u8]) -> usize {
+    u16::from_be_bytes([data[0], data[1]]) as usize
+}
+fn be32(data: &[u8]) -> usize {
+    u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize
+}
+
+impl Picture {
+    pub fn parse(mut frame: &[u8]) -> Result<Self> {
+        let size = frame.len();
+        let prefix = take(&mut frame, 8, "frame prefix")?;
+        if &prefix[4..] != b"icpf" {
+            return Err(Identifier);
+        }
+        if size > MAX_FRAME_BYTES || be32(prefix) != size {
+            return Err(Size);
+        }
+        let header_size = be16(frame.get(..2).ok_or(Syntax("frame header size"))?);
+        let mut header = take(&mut frame, header_size, "frame header size")?;
+        let fields = take(&mut header, 20, "frame header")?;
+        let version = fields[3];
+        if version > 1 {
+            return Err(Version(version));
+        }
+        let width = be16(&fields[8..]) as u32;
+        let height = be16(&fields[10..]) as u32;
+        if !(1..=MAX_DIMENSION).contains(&width)
+            || !(1..=MAX_DIMENSION).contains(&height)
+            || width * height > MAX_PIXELS
+        {
+            return Err(Size);
+        }
+        let mode = (fields[12] >> 2) & 3;
+        if mode != 0 {
+            return Err(Interlace(mode));
+        }
+        let chroma = fields[12] >> 6;
+        if !(2..=3).contains(&chroma) || (version == 0 && chroma != 2) {
+            return Err(Chroma(chroma));
+        }
+        let alpha = fields[17] & 15;
+        if alpha > 2 || (alpha != 0 && (version == 0 || chroma != 3)) {
+            return Err(Alpha(alpha));
+        }
+        let mut matrix = [4u8; 64];
+        let mut metadata = Vec::with_capacity(128);
+        for flag in [2, 1] {
+            if fields[19] & flag != 0 {
+                matrix.copy_from_slice(take(&mut header, 64, "quantization matrix")?);
+                if !matrix.iter().all(|w| (2..=63).contains(w)) {
+                    return Err(Syntax("quantization weight"));
+                }
+            }
+            metadata.extend(matrix.map(u32::from));
+        }
+
+        let fields = frame.get(..8).ok_or(Syntax("picture header"))?;
+        let mut picture = take(&mut frame, be32(&fields[1..]), "picture size")?;
+        take(
+            &mut picture,
+            usize::from(fields[0] >> 3),
+            "picture header size",
+        )?;
+        if fields[0] >> 3 < 8 || frame.iter().any(|&b| b != 0) {
+            return Err(Syntax("picture header or stuffing"));
+        }
+        let mut row = Vec::new();
+        let mut remaining = width.div_ceil(16);
+        let mut slice_width = 1 << ((fields[7] >> 4) & 3);
+        while remaining > 0 {
+            while slice_width > remaining {
+                slice_width /= 2;
+            }
+            row.push(slice_width);
+            remaining -= slice_width;
+        }
+        let columns = row.len() as u32;
+        let rows = height.div_ceil(16);
+        let table = take(&mut picture, 2 * (columns * rows) as usize, "slice table")?;
+        let mut result = Self {
+            width,
+            height,
+            chroma,
+            alpha,
+            columns,
+            metadata,
+            words: Vec::new(),
+        };
+        for y in 0..rows {
+            let mut x = 0;
+            for (column, &mbs) in row.iter().enumerate() {
+                let index = 2 * (y as usize * row.len() + column);
+                let slice = take(&mut picture, be16(&table[index..]), "slice size")?;
+                result.slice(slice, x, y, mbs)?;
+                x += mbs;
+            }
+        }
+        if !picture.is_empty() {
+            return Err(Syntax("unclaimed picture bytes"));
+        }
+        Ok(result)
+    }
+
+    fn slice(&mut self, mut data: &[u8], x: u32, y: u32, mbs: u32) -> Result<()> {
+        let header_len = data.first().ok_or(Syntax("empty slice"))? >> 3;
+        let header = take(&mut data, header_len.into(), "slice header size")?;
+        if header.len() < if self.alpha == 0 { 6 } else { 8 } {
+            return Err(Syntax("slice header"));
+        }
+        let index = u32::from(header[1]);
+        if !(1..=224).contains(&index) {
+            return Err(Syntax("quantization index"));
+        }
+        self.metadata
+            .extend([x, y, mbs, index + 3 * index.saturating_sub(128)]);
+        let y_data = take(&mut data, be16(&header[2..]), "luma size")?;
+        let cb = take(&mut data, be16(&header[4..]), "Cb size")?;
+        let cr_len = if self.alpha == 0 {
+            data.len()
+        } else {
+            be16(&header[6..])
+        };
+        let cr = take(&mut data, cr_len, "Cr size")?;
+        for (i, component) in [y_data, cb, cr, data].into_iter().enumerate() {
+            if component.is_empty() && (i != 3 || self.alpha != 0) {
+                return Err(Syntax("empty component"));
+            }
+            self.metadata
+                .extend([self.words.len() as u32, component.len() as u32 * 8]);
+            let (whole, tail) = component.as_chunks::<4>();
+            self.words
+                .extend(whole.iter().copied().map(u32::from_be_bytes));
+            if !tail.is_empty() {
+                let mut padded = [0; 4];
+                padded[..tail.len()].copy_from_slice(tail);
+                self.words.push(u32::from_be_bytes(padded));
+            }
+        }
+        Ok(())
+    }
+}
