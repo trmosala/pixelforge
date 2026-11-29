@@ -40,6 +40,12 @@ fn native_alpha_ownership_and_mutations() -> TestResult {
     }
 
     let valid = flat(16, 0xa12b);
+    let mut ten = decoder.decode_at_depth(&valid, 10)?;
+    assert_eq!(ten.bit_depth(), 10);
+    assert_eq!(
+        decoder.download(&mut ten)?[..3],
+        [vec![512; 13], vec![512; 13], vec![512; 13]]
+    );
     let mut bad = valid.clone();
     bad[46..48].fill(0);
     assert!(matches!(

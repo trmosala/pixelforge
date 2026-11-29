@@ -68,7 +68,7 @@ impl ProResFrame {
     }
     /// Color output depth. The optional alpha plane preserves its coded 8 or 16
     /// bits and reports its own depth via [`ProResPlane::bit_depth`]. The ProRes
-    /// bitstream has no color source-depth field. We render 4:2:2 to 10 bits and
+    /// bitstream has no color source-depth field. By default we render 4:2:2 to 10 bits and
     /// 4:4:4 to 12, using low-aligned integer codes for all components.
     pub fn bit_depth(&self) -> u32 {
         self.planes[0].bit_depth()
@@ -98,6 +98,23 @@ impl ProResDecoder {
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<ProResFrame> {
         let pic = Picture::parse(packet)?;
+        let depth = if pic.chroma == 2 { 10 } else { 12 };
+        self.decode_picture(pic, depth)
+    }
+
+    /// Use the container decoder's negotiated native output precision. Opaque 4:4:4
+    /// can also be rendered at 10 bits. Alpha retains its independent coded depth.
+    pub fn decode_at_depth(&mut self, packet: &[u8], depth: u32) -> Result<ProResFrame> {
+        let pic = Picture::parse(packet)?;
+        if depth != 10 && !(depth == 12 && pic.chroma == 3) {
+            return Err(PixelForgeError::InvalidInput(
+                "unsupported ProRes output precision".into(),
+            ));
+        }
+        self.decode_picture(pic, depth)
+    }
+
+    fn decode_picture(&mut self, pic: Picture, depth: u32) -> Result<ProResFrame> {
         let ctx = &self.gpu.commands.ctx;
         let limit = ctx.device_properties().limits;
         if pic.width.max(pic.height) > limit.max_image_dimension2_d
@@ -113,7 +130,6 @@ impl ProResDecoder {
         let metadata = Buffer::storage(ctx, pic.metadata.len(), to_device)?;
         let status = Buffer::storage(ctx, 1, to_device | from_device)?;
         let host_status = Buffer::readback(ctx, 1)?;
-        let depth = if pic.chroma == 2 { 10 } else { 12 };
         let mut planes = Vec::new();
         for i in 0..(3 + usize::from(pic.alpha != 0)) {
             let width = if pic.chroma == 2 && i != 0 {
