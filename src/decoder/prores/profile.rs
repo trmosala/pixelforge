@@ -23,7 +23,7 @@ impl Profile {
         }
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(3);
+            .query_count(10);
         let pool = unsafe { ctx.device().create_query_pool(&info, None) }
             .map_err(PixelForgeError::vk("vkCreateQueryPool"))?;
         Ok(Some(Self {
@@ -36,7 +36,9 @@ impl Profile {
     pub fn stamp(&self, cmd: vk::CommandBuffer, index: u32) {
         unsafe {
             if index == 0 {
-                self.ctx.device().cmd_reset_query_pool(cmd, self.pool, 0, 3);
+                self.ctx
+                    .device()
+                    .cmd_reset_query_pool(cmd, self.pool, 0, 10);
             }
             self.ctx.device().cmd_write_timestamp(
                 cmd,
@@ -47,13 +49,13 @@ impl Profile {
         }
     }
 
-    pub fn log(&self, stages: [Instant; 5]) -> Result<()> {
-        let mut ticks = [0u64; 3];
+    pub fn log(&self, stages: [Instant; 5], planes: usize, upload_record_us: f64) -> Result<()> {
+        let mut ticks = [0u64; 10];
         unsafe {
             self.ctx.device().get_query_pool_results(
                 self.pool,
                 0,
-                &mut ticks,
+                &mut ticks[..2 + 2 * planes],
                 vk::QueryResultFlags::TYPE_64,
             )
         }
@@ -65,7 +67,7 @@ impl Profile {
         };
         let cpu_us = |i: usize| (stages[i + 1] - stages[i]).as_secs_f64() * 1e6;
         tracing::debug!(target: "prores_timing", parse_us=cpu_us(0), alloc_us=cpu_us(1),
-            record_us=cpu_us(2), submit_wait_us=cpu_us(3), gpu_upload_us=gpu_us(0), gpu_compute_us=gpu_us(1));
+            record_us=cpu_us(2), upload_record_us, submit_wait_us=cpu_us(3), gpu_upload_us=gpu_us(0), gpu_entropy_us=(0..planes).map(|i| gpu_us(1+2*i)).sum::<f64>(), gpu_idct_write_us=(0..planes).map(|i| gpu_us(2+2*i)).sum::<f64>());
         Ok(())
     }
 }

@@ -1,39 +1,32 @@
-// Progressive ProRes. One workgroup owns one slice of one component.
-// Lane zero decodes the serial entropy stream. All lanes then transform
-// the slice's blocks in shared memory; nothing is shared between slices.
+// One invocation owns the bounded entropy cursor of one slice component.
 #version 450
-layout(local_size_x = 64) in;
+layout(local_size_x = 16) in;
 layout(binding = 0, std430) readonly buffer Packet { uint words[]; };
-layout(binding = 1, std430) readonly buffer Metadata { uint meta[]; };
 layout(binding = 2, std430) buffer Status { uint error; };
-layout(binding = 3, r32ui) uniform writeonly uimage2D planeImage;
-layout(push_constant) uniform Params {
-    uint plane;
-    uint chroma;
-    uint depth;
-    uint alphaType;
-} pc;
+#define COEFFICIENT_ACCESS writeonly
+#include "prores_common.glsl"
 
-shared int coefficients[2048]; // Scan index first, then block index.
-shared float horizontal[2048]; // Block index first, then row and column.
-
-// RDD 36 Figure 4: spatial frequency (v,u) to progressive scan index.
-const uint scan[64] = uint[](
-    0,1,4,5,16,17,21,22, 2,3,6,7,18,20,23,28,
-    8,9,12,13,19,24,27,29, 10,11,14,15,25,26,30,31,
-    32,33,37,38,45,46,53,54, 34,36,39,44,47,52,55,60,
-    35,40,43,48,51,56,59,61, 41,42,49,50,57,58,62,63);
-
-// A private cursor into one independently word-padded component.
+// Word loads may straddle component boundaries. Only the validated bit range
+// participates in a symbol or the end-of-component stuffing check.
 uint base, limit, pos;
 bool valid = true;
+uint wordAt(uint index) {
+    uint w = words[index];
+    return (w << 24) | ((w & 0xff00u) << 8) | ((w >> 8) & 0xff00u) | (w >> 24);
+}
+uint cachedIndex = 0xffffffffu;
+uvec2 cachedWords;
 uint windowBits() {
     if (pos >= limit) return 0;
     uint i = pos / 32, shift = pos % 32;
-    uint value = words[base + i] << shift;
-    if (shift != 0 && i + 1 < (limit + 31) / 32)
-        value |= words[base + i + 1] >> (32 - shift);
-    return value;
+    if (i != cachedIndex) {
+        cachedWords.x = wordAt(base + i);
+        cachedWords.y = i + 1 < (limit + 31)/32 ? wordAt(base + i + 1) : 0;
+        cachedIndex = i;
+    }
+    uint value = cachedWords.x << shift;
+    if (shift != 0) value |= cachedWords.y >> (32 - shift);
+    return value & (0xffffffffu << (32u - min(limit - pos, 32u)));
 }
 uint readBits(uint count) {
     if (count > limit - pos || count > 31) { valid = false; return 0; }
@@ -45,14 +38,30 @@ uint readBits(uint count) {
 
 // RDD 36 section 7.1.1.1. The triple is (lastRiceQ, kRice, kExp).
 // -1 for lastRiceQ selects the pure exponential code.
+// Decode one VLC against a 32-bit lookahead. A length over 32 requests
+// the checked slow path, which can span two lookaheads.
+uvec2 vlc(uint bits, ivec3 book) {
+    int q = 31 - findMSB(bits);
+    if (q > 20) return uvec2(0, 64);
+    int groups = book.x + 1;
+    uint suffix = q < groups ? uint(book.y) : uint(q - groups + book.z);
+    uint length = uint(q + 1) + suffix;
+    uint prefix = q < groups ? uint(q << book.y)
+        : uint(groups << book.y) + (1u << suffix) - (1u << book.z);
+    return uvec2(prefix + ((bits >> ((32u - length) & 31u)) & ((1u << suffix)-1)), length);
+}
 uint symbol(ivec3 book) {
-    int q = 31 - findMSB(windowBits());
-    if (q > 20 || uint(q + 1) > limit - pos) { valid = false; return 0; }
-    pos += uint(q + 1);
-    if (q <= book.x) return (uint(q) << book.y) + readBits(uint(book.y));
-    int riceGroups = book.x + 1;
-    uint suffix = uint(q - riceGroups + book.z);
-    return uint(riceGroups << book.y) + (1u << suffix) - (1u << book.z) + readBits(suffix);
+    uint bits = windowBits();
+    uvec2 code = vlc(bits, book);
+    if (code.y > limit - pos || code.y == 64) { valid = false; return 0; }
+    if (code.y > 32) {
+        uint prefixLength = 32u - uint(findMSB(bits));
+        pos += prefixLength;
+        uint suffix = code.y - prefixLength;
+        return uint((book.x+1) << book.y) + (1u << suffix) - (1u << book.z) + readBits(suffix);
+    }
+    pos += code.y;
+    return code.x;
 }
 ivec3 expBook(int order) { return ivec3(-1, 0, order); }
 // RDD 36 Tables 9, 10 and 11.
@@ -61,24 +70,22 @@ ivec3 dcBook(int previous) {
     if (magnitude == 2) return ivec3(1,2,3);
     return expBook(min(magnitude, 3));
 }
+// Two-bit packed columns of RDD 36 tables 10 and 11: Rice group count,
+// Rice order and exponential order for previous values 0..15 (saturating).
 ivec3 runBook(uint previous) {
-    if (previous < 2) return ivec3(2,0,1);
-    if (previous < 4) return ivec3(1,0,1);
-    if (previous == 4) return expBook(0);
-    if (previous < 9) return ivec3(1,1,2);
-    return expBook(previous < 15 ? 1 : 2);
+    uint shift = min(previous, 15u) * 2;
+    return ivec3((uvec3(0x2a8afu, 0x15400u, 0x9556a855u) >> shift) & 3u) - ivec3(1,0,0);
 }
 ivec3 levelBook(uint previous) {
-    if (previous == 0) return ivec3(2,0,2);
-    if (previous == 1) return ivec3(1,0,1);
-    if (previous == 2) return ivec3(2,0,1);
-    return expBook(previous == 3 ? 0 : previous < 8 ? 1 : 2);
+    uint shift = min(previous, 15u) * 2;
+    return ivec3((uvec3(0x3bu, 0x0u, 0xaaaa5516u) >> shift) & 3u) - ivec3(1,0,0);
 }
 int signedSymbol(uint n) { return (n & 1) == 0 ? int(n / 2) : -int(n / 2 + 1); }
 
-void entropy(uint blocks) {
+void entropy(uint blocks, uint start, uint capacity) {
     int dc = signedSymbol(symbol(expBook(5)));
-    coefficients[0] = dc;
+    uint values = start + 1;
+    scratch[values] = uint(dc);
     int previousDiff = 3;
     for (uint i = 1; i < blocks && valid; ++i) {
         int difference = signedSymbol(symbol(dcBook(previousDiff)));
@@ -86,17 +93,40 @@ void entropy(uint blocks) {
         previousDiff = difference;
         dc += difference;
         if (abs(dc) > 65535) valid = false;
-        coefficients[i] = dc;
+        scratch[values+i] = uint(dc);
     }
+    uint indices = values + blocks + capacity, tokens = 0, low = 0;
     uint previousRun = 4, previousLevel = 1, n = blocks;
-    while (n < blocks * 64 && valid && (limit - pos > 31 || windowBits() != 0)) {
-        previousRun = symbol(runBook(previousRun));
+    while (n < blocks * 64 && valid) {
+        uint bits = windowBits();
+        if (bits == 0 && limit - pos <= 31) break;
+        ivec3 runCode = runBook(previousRun), levelCode = levelBook(previousLevel);
+        uvec2 run = vlc(bits, runCode);
+        uvec2 level = vlc(bits << (run.y & 31u), levelCode);
+        uint length = run.y + level.y + 1;
+        uint sign;
+        if (length <= 32 && length <= limit - pos) {
+            previousRun = run.x;
+            previousLevel = level.x;
+            sign = (bits >> (32u - length)) & 1u;
+            pos += length;
+        } else {
+            previousRun = symbol(runCode);
+            previousLevel = symbol(levelCode);
+            sign = readBits(1);
+        }
         if (previousRun >= blocks * 64 - n) { valid = false; break; }
         n += previousRun;
-        previousLevel = symbol(levelBook(previousLevel));
         int magnitude = int(previousLevel + 1);
-        coefficients[n++] = readBits(1) == 0 ? magnitude : -magnitude;
+        if (tokens >= capacity) { valid = false; break; }
+        scratch[values + blocks + tokens] = uint(sign == 0 ? magnitude : -magnitude);
+        if ((tokens & 1) == 0) low = n;
+        else scratch[indices + tokens/2] = low | (n << 16);
+        ++tokens;
+        ++n;
     }
+    if ((tokens & 1) != 0) scratch[indices+tokens/2] = low;
+    scratch[start] = tokens;
     if (limit - pos > 31 || windowBits() != 0) valid = false;
 }
 
@@ -137,72 +167,27 @@ void alpha(uvec2 origin, uint stride) {
     if ((n != count && n != padded) || limit - pos > 7 || windowBits() != 0) valid = false;
 }
 
-// Orthonormal 8-point IDCT basis, indexed by spatial coordinate and frequency.
-const float basis[64] = float[](
-    0.3535533906, 0.4903926402, 0.4619397663, 0.4157348062, 0.3535533906, 0.2777851165, 0.1913417162, 0.0975451610,
-    0.3535533906, 0.4157348062, 0.1913417162, -0.0975451610, -0.3535533906, -0.4903926402, -0.4619397663, -0.2777851165,
-    0.3535533906, 0.2777851165, -0.1913417162, -0.4903926402, -0.3535533906, 0.0975451610, 0.4619397663, 0.4157348062,
-    0.3535533906, 0.0975451610, -0.4619397663, -0.2777851165, 0.3535533906, 0.4157348062, -0.1913417162, -0.4903926402,
-    0.3535533906, -0.0975451610, -0.4619397663, 0.2777851165, 0.3535533906, -0.4157348062, -0.1913417162, 0.4903926402,
-    0.3535533906, -0.2777851165, -0.1913417162, 0.4903926402, -0.3535533906, -0.0975451610, 0.4619397663, -0.4157348062,
-    0.3535533906, -0.4157348062, 0.1913417162, 0.0975451610, -0.3535533906, 0.4903926402, -0.4619397663, 0.2777851165,
-    0.3535533906, -0.4903926402, 0.4619397663, -0.4157348062, 0.3535533906, -0.2777851165, 0.1913417162, -0.0975451610);
-
 void main() {
-    uint slice = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint desc = 128 + 12 * slice, lane = gl_LocalInvocationIndex;
-    uint mbs = meta[desc + 2];
-    base = meta[desc + 4 + 2 * pc.plane];
-    limit = meta[desc + 5 + 2 * pc.plane];
-    pos = 0;
-    // Guard shared-array and packet addressing even if a descriptor is invalid.
+    uint slice = gl_GlobalInvocationID.x;
+    uint plane = pc.plane + gl_WorkGroupID.y;
+    if (slice >= pc.slices) return;
+    uint desc = 128 + 15 * slice;
+    uint mbs = meta[desc+2], start;
+    base = meta[desc + 4 + 2 * plane];
+    limit = meta[desc + 5 + 2 * plane];
+    pos = (base % 4u) * 8;
+    base /= 4;
     uint available = uint(words.length());
+    uint blocks = mbs * (plane == 0 || pc.chroma == 3 ? 4 : 2), capacity;
     if (mbs == 0 || mbs > 8 || (mbs & (mbs - 1)) != 0 ||
         limit == 0 || limit > 65535u * 8 || base > available ||
-        (limit + 31) / 32 > available - base) {
-        if (lane == 0) atomicMin(error, 4 * slice + pc.plane);
+        (pos + limit + 31) / 32 > available - base ||
+        (plane != 3 && !workspace(desc, plane, blocks, start, capacity))) {
+        atomicMin(error, 4 * slice + plane);
         return;
     }
-    uvec2 origin = uvec2(meta[desc], meta[desc + 1]) * 16;
-    bool luma = pc.plane == 0;
-    uint perMb = luma || pc.chroma == 3 ? 4 : 2;
-    uint blocks = perMb * mbs;
-    if (pc.plane != 3) {
-        for (uint block = 0; block < blocks; ++block) coefficients[64 * block + lane] = 0;
-    }
-    barrier();
-    if (lane == 0) {
-        if (pc.plane == 3) alpha(origin, 16 * mbs);
-        else entropy(blocks);
-        if (!valid) atomicMin(error, 4 * slice + pc.plane);
-    }
-    if (pc.plane == 3) return;
-    barrier();
-
-    uint x = lane % 8, y = lane / 8;
-    uint matrix = luma ? 0 : 64;
-    for (uint block = 0; block < blocks; ++block) {
-        float sum = 0;
-        for (uint u = 0; u < 8; ++u) {
-            uint freq = 8*y + u;
-            float f = float(coefficients[scan[freq] * blocks + block]) * float(meta[matrix + freq]);
-            sum += f * basis[8*x + u];
-        }
-        horizontal[64 * block + lane] = sum * (float(meta[desc + 3]) / 8.0);
-    }
-    barrier();
-    uint mbWidth = perMb == 4 ? 16 : 8;
-    origin.x = meta[desc] * mbWidth;
-    for (uint block = 0; block < blocks; ++block) {
-        float sum = 0;
-        for (uint v = 0; v < 8; ++v) sum += horizontal[64*block + 8*v + x] * basis[8*y + v];
-        uint b = block % perMb;
-        // Figures 6–8: chroma scans blocks down, luma scans across.
-        uvec2 xy = origin + uvec2(block/perMb * mbWidth + 8 * (luma ? b%2 : b/2) + x,
-                                  8 * (luma ? b/2 : b%2) + y);
-        float codes = float(1u << pc.depth);
-        uint s = uint(clamp(floor((sum + 256.0) * (codes / 512.0) + 0.5), 4.0, codes - 5.0));
-        if (all(lessThan(xy, uvec2(imageSize(planeImage)))))
-            imageStore(planeImage, ivec2(xy), uvec4(s));
-    }
+    limit += pos;
+    if (plane == 3) alpha(uvec2(meta[desc], meta[desc + 1]) * 16, 16 * mbs);
+    else entropy(blocks, start, capacity);
+    if (!valid) atomicMin(error, 4 * slice + plane);
 }

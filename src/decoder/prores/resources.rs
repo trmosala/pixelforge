@@ -36,6 +36,25 @@ impl Buffer {
         }
     }
 
+    /// Grow a per-slot allocation in 64 KiB increments as packet sizes vary.
+    /// Descriptors still expose only the live length of the current packet.
+    pub fn reserve<'a>(
+        slot: &'a mut Option<Self>,
+        ctx: &VideoContext,
+        count: usize,
+    ) -> Result<&'a Self> {
+        if slot.as_ref().is_none_or(|buffer| buffer.count < count) {
+            let limit = ctx.device_properties().limits.max_storage_buffer_range as usize / 4;
+            let size = count.next_multiple_of(16384).min(limit);
+            *slot = Some(Self::storage(
+                ctx,
+                size,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )?);
+        }
+        Ok(slot.as_ref().expect("initialized above"))
+    }
+
     pub fn storage(
         context: &VideoContext,
         count: usize,
@@ -73,21 +92,24 @@ impl Buffer {
     /// Record the words into the command buffer. Vulkan copies the bytes
     /// during recording; each update is a multiple of four and at most 64 KiB.
     pub fn record_upload(&self, cmd: vk::CommandBuffer, words: &[u32]) {
-        debug_assert_eq!(self.count, words.len());
-        const WORDS_PER_UPDATE: usize = 65536 / 4;
-        for (i, block) in words.chunks(WORDS_PER_UPDATE).enumerate() {
-            // Every bit pattern in a u32 is initialized and can be read as bytes.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    block.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(block),
-                )
-            };
-            unsafe {
-                self.context
-                    .device()
-                    .cmd_update_buffer(cmd, self.handle, (i * 65536) as u64, bytes)
-            };
+        // Every stored u32 is initialized and can be read as bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        self.record_bytes(cmd, bytes);
+    }
+
+    pub fn record_bytes(&self, cmd: vk::CommandBuffer, bytes: &[u8]) {
+        debug_assert!(bytes.len().div_ceil(4) <= self.count);
+        let aligned = bytes.len() & !3;
+        let d = self.context.device();
+        for (i, chunk) in bytes[..aligned].chunks(65536).enumerate() {
+            unsafe { d.cmd_update_buffer(cmd, self.handle, (i * 65536) as u64, chunk) };
+        }
+        if aligned != bytes.len() {
+            let mut tail = [0; 4];
+            tail[..bytes.len() - aligned].copy_from_slice(&bytes[aligned..]);
+            unsafe { d.cmd_update_buffer(cmd, self.handle, aligned as u64, &tail) };
         }
     }
 

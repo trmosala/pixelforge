@@ -19,7 +19,7 @@ FILE_SIZE=$(stat -c%s "$SPV_PATH" 2>/dev/null || stat -f%z "$SPV_PATH" 2>/dev/nu
 echo "Written $FILE_SIZE bytes to $SPV_PATH"
 
 # The ProRes compute decoder, sampling example and plane-view test.
-for path in shader/prores examples/shader/sample_frame tests/shader/sample_planes; do
+for path in shader/prores shader/prores_idct examples/shader/sample_frame tests/shader/sample_planes; do
     name="$(basename "$path")"
     EXAMPLE_SRC="$PROJECT_ROOT/$path.comp"
     EXAMPLE_SPV="$PROJECT_ROOT/$path.spv"

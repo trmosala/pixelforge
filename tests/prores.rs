@@ -161,3 +161,39 @@ fn compare_generated_frames() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan compute"]
+fn queued_results_own_images_and_errors_in_submission_order() -> TestResult {
+    common::init_logging();
+    let ctx = VideoContextBuilder::new()
+        .enable_validation(std::env::var_os("PIXELFORGE_VALIDATION").is_some())
+        .build()?;
+    let mut decoder = ProResDecoder::new(ctx.clone())?;
+    let mut bad = flat(8, 19);
+    bad[46..48].fill(0);
+    assert!(decoder.try_submit(&bad)?);
+    let mut unaligned = vec![0];
+    unaligned.extend(flat(8, 37));
+    assert!(decoder.try_submit(&unaligned[1..])?);
+    assert!(!decoder.try_submit(&flat(8, 66))?);
+    assert!(matches!(
+        decoder.receive(),
+        Err(PixelForgeError::ProRes(ProResError::Entropy {
+            slice: 0,
+            plane: 0
+        }))
+    ));
+    assert!(decoder.try_submit(&flat(8, 66))?);
+    let mut held = decoder.receive()?.unwrap();
+    let mut next = decoder.receive()?.unwrap();
+    assert!(decoder.receive()?.is_none());
+    assert_ne!(held.planes()[0].image(), next.planes()[0].image());
+    assert_eq!(decoder.download(&mut next)?[3], [66; 13]);
+    drop(next);
+    assert!(decoder.try_submit(&flat(16, 514))?);
+    assert!(decoder.try_submit(&flat(8, 99))?);
+    drop(decoder);
+    assert_eq!(ProResDecoder::new(ctx)?.download(&mut held)?[3], [37; 13]);
+    Ok(())
+}
