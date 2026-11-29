@@ -15,10 +15,10 @@ pub(super) struct Picture {
     pub chroma: u8,
     pub alpha: u8,
     pub columns: u32,
-    // Two raster-order matrices, then one 12-word descriptor per slice.
+    // Two raster-order matrices, the 15-word slice descriptors, then the color worklist.
     pub metadata: Vec<u32>,
-    // Independent MSB-first word streams, zero-padded within each component.
-    pub words: Vec<u32>,
+    // Maximum workspace in u32s for the three color components.
+    pub scratch: [u32; 3],
 }
 
 fn take<'a>(data: &mut &'a [u8], count: usize, field: &'static str) -> Result<&'a [u8]> {
@@ -82,7 +82,9 @@ impl Picture {
         }
 
         let fields = frame.get(..8).ok_or(Syntax("picture header"))?;
+        let picture_start = size - frame.len();
         let mut picture = take(&mut frame, be32(&fields[1..]), "picture size")?;
+        let picture_end = picture_start + picture.len();
         take(
             &mut picture,
             usize::from(fields[0] >> 3),
@@ -104,6 +106,7 @@ impl Picture {
         let columns = row.len() as u32;
         let rows = height.div_ceil(16);
         let table = take(&mut picture, 2 * (columns * rows) as usize, "slice table")?;
+        metadata.reserve_exact((18 * columns * rows) as usize);
         let mut result = Self {
             width,
             height,
@@ -111,24 +114,37 @@ impl Picture {
             alpha,
             columns,
             metadata,
-            words: Vec::new(),
+            scratch: [0; 3],
         };
         for y in 0..rows {
             let mut x = 0;
             for (column, &mbs) in row.iter().enumerate() {
                 let index = 2 * (y as usize * row.len() + column);
+                let offset = (picture_end - picture.len()) as u32;
                 let slice = take(&mut picture, be16(&table[index..]), "slice size")?;
-                result.slice(slice, x, y, mbs)?;
+                result.slice(slice, offset, x, y, mbs)?;
                 x += mbs;
             }
         }
         if !picture.is_empty() {
             return Err(Syntax("unclaimed picture bytes"));
         }
+        // Start the longest entropy cursors first and group streams of similar
+        // length so one long stream does not leave the other lanes idle.
+        let mut buckets: [Vec<u32>; 16] = Default::default();
+        for (slice, desc) in result.metadata[128..].chunks_exact(15).enumerate() {
+            for plane in 0..3 {
+                let bytes = desc[5 + 2 * plane] / 8;
+                buckets[bytes.ilog2() as usize].push(4 * slice as u32 + plane as u32);
+            }
+        }
+        for bucket in buckets.iter().rev() {
+            result.metadata.extend_from_slice(bucket);
+        }
         Ok(result)
     }
 
-    fn slice(&mut self, mut data: &[u8], x: u32, y: u32, mbs: u32) -> Result<()> {
+    fn slice(&mut self, mut data: &[u8], offset: u32, x: u32, y: u32, mbs: u32) -> Result<()> {
         let header_len = data.first().ok_or(Syntax("empty slice"))? >> 3;
         let header = take(&mut data, header_len.into(), "slice header size")?;
         if header.len() < if self.alpha == 0 { 6 } else { 8 } {
@@ -148,21 +164,22 @@ impl Picture {
             be16(&header[6..])
         };
         let cr = take(&mut data, cr_len, "Cr size")?;
+        let starts = self.scratch;
+        let mut offset = offset + u32::from(header_len);
         for (i, component) in [y_data, cb, cr, data].into_iter().enumerate() {
             if component.is_empty() && (i != 3 || self.alpha != 0) {
                 return Err(Syntax("empty component"));
             }
-            self.metadata
-                .extend([self.words.len() as u32, component.len() as u32 * 8]);
-            let (whole, tail) = component.as_chunks::<4>();
-            self.words
-                .extend(whole.iter().copied().map(u32::from_be_bytes));
-            if !tail.is_empty() {
-                let mut padded = [0; 4];
-                padded[..tail.len()].copy_from_slice(tail);
-                self.words.push(u32::from_be_bytes(padded));
+            self.metadata.extend([offset, component.len() as u32 * 8]);
+            offset += component.len() as u32;
+            if i < 3 {
+                // Each AC token consumes at least a run, magnitude and sign bit.
+                let blocks = mbs * if i == 0 || self.chroma == 3 { 4 } else { 2 };
+                let tokens = (63 * blocks).min(component.len() as u32 * 8 / 3);
+                self.scratch[i] += 1 + blocks + tokens + tokens.div_ceil(2);
             }
         }
+        self.metadata.extend(starts);
         Ok(())
     }
 }

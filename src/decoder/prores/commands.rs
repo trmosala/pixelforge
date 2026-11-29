@@ -44,6 +44,12 @@ impl Commands {
     }
 
     pub fn finish(&mut self, wait: Option<TimelinePoint>) -> Result<TimelinePoint> {
+        let point = self.submit(wait)?;
+        self.wait()?;
+        Ok(point)
+    }
+
+    pub fn submit(&mut self, wait: Option<TimelinePoint>) -> Result<TimelinePoint> {
         let d = self.ctx.device();
         let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
         let (semaphore, value) = self.timeline.pending_signal();
@@ -63,15 +69,27 @@ impl Commands {
                 .submit2(self.queue, &[submit], self.fence)
                 .map_err(PixelForgeError::vk("vkQueueSubmit2"))?;
             self.timeline.commit();
-            if let Err(e) = d.wait_for_fences(&[self.fence], true, u64::MAX) {
-                // Preserve resource lifetimes even if the host fence wait ran out of memory.
-                self.ctx
-                    .wait_queue_idle(self.queue)
-                    .map_err(PixelForgeError::vk("vkQueueWaitIdle"))?;
-                return Err(PixelForgeError::vulkan("vkWaitForFences", e));
-            }
         }
         Ok(point)
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        unsafe {
+            match self
+                .ctx
+                .device()
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+            {
+                Ok(()) => (),
+                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(PixelForgeError::DeviceLost),
+                // A successful queue-idle wait also establishes completion.
+                Err(_) => self
+                    .ctx
+                    .wait_queue_idle(self.queue)
+                    .map_err(PixelForgeError::vk("vkQueueWaitIdle"))?,
+            }
+        }
+        Ok(())
     }
 }
 

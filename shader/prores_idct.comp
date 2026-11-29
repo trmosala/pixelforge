@@ -1,0 +1,104 @@
+// Reconstruct one color slice. The specialization is limited by the device.
+#version 450
+layout(local_size_x = 128, local_size_x_id = 0) in;
+#define COEFFICIENT_ACCESS readonly
+#include "prores_common.glsl"
+
+// RDD 36 Figure 4: progressive scan index to raster frequency.
+const uint frequency[64] = uint[](
+    0, 1, 8, 9, 2, 3, 10, 11,
+    16, 17, 24, 25, 18, 19, 26, 27,
+    4, 5, 12, 20, 13, 6, 7, 14,
+    21, 28, 29, 22, 15, 23, 30, 31,
+    32, 33, 40, 48, 41, 34, 35, 42,
+    49, 56, 57, 50, 43, 36, 37, 44,
+    51, 58, 59, 52, 45, 38, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63);
+
+// Orthonormal 8-point IDCT basis, indexed by spatial coordinate and frequency.
+const float basis[64] = float[](
+    0.3535533906, 0.4903926402, 0.4619397663, 0.4157348062, 0.3535533906, 0.2777851165, 0.1913417162, 0.0975451610,
+    0.3535533906, 0.4157348062, 0.1913417162, -0.0975451610, -0.3535533906, -0.4903926402, -0.4619397663, -0.2777851165,
+    0.3535533906, 0.2777851165, -0.1913417162, -0.4903926402, -0.3535533906, 0.0975451610, 0.4619397663, 0.4157348062,
+    0.3535533906, 0.0975451610, -0.4619397663, -0.2777851165, 0.3535533906, 0.4157348062, -0.1913417162, -0.4903926402,
+    0.3535533906, -0.0975451610, -0.4619397663, 0.2777851165, 0.3535533906, -0.4157348062, -0.1913417162, 0.4903926402,
+    0.3535533906, -0.2777851165, -0.1913417162, 0.4903926402, -0.3535533906, -0.0975451610, 0.4619397663, -0.4157348062,
+    0.3535533906, -0.4157348062, 0.1913417162, 0.0975451610, -0.3535533906, 0.4903926402, -0.4619397663, 0.2777851165,
+    0.3535533906, -0.4903926402, 0.4619397663, -0.4157348062, 0.3535533906, -0.2777851165, 0.1913417162, -0.0975451610);
+
+shared float horizontal[2048];
+shared int coefficients[2048];
+
+uint sampleCode(float sum) {
+    float codes = float(1u << pc.depth);
+    return uint(clamp(floor((sum + 256.0) * (codes / 512.0) + 0.5), 4.0, codes - 5.0));
+}
+
+void storeCode(uvec2 xy, uint code) {
+    if (all(lessThan(xy, uvec2(imageSize(planeImage)))))
+        imageStore(planeImage, ivec2(xy), uvec4(code));
+}
+
+void main() {
+    uint slice = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint desc = 128 + 15 * slice, mbs = meta[desc + 2];
+    if (mbs == 0 || mbs > 8 || (mbs & (mbs - 1)) != 0) return;
+    bool luma = pc.plane == 0;
+    uint perMb = luma || pc.chroma == 3 ? 4 : 2;
+    uint blocks = mbs * perMb, lane = gl_LocalInvocationIndex;
+    uint start, capacity;
+    if (!workspace(desc, pc.plane, blocks, start, capacity)) return;
+    uint tokens = min(scratch[start], capacity);
+    uint values = start + 1, matrix = luma ? 0 : 64;
+    uint mbWidth = perMb == 4 ? 16 : 8;
+    uvec2 origin = uvec2(meta[desc] * mbWidth, meta[desc + 1] * 16);
+    float scale = float(meta[desc + 3]) / 8.0;
+    if (tokens == 0) {
+        // Each 8x8 block has a single DC code. Write consecutive image columns.
+        uint span = mbs * mbWidth, column = lane % span;
+        for (uint band = 0; band < 2; ++band) {
+            uint bx = (column % mbWidth) / 8;
+            uint b = luma ? 2*band + bx : 2*bx + band;
+            uint block = column/mbWidth * perMb + b;
+            float f = float(int(scratch[values + block])) * float(meta[matrix]);
+            uint code = sampleCode((f * basis[0] * scale) * basis[0]);
+            for (uint row = lane/span; row < 8; row += gl_WorkGroupSize.x/span)
+                storeCode(origin + uvec2(column, 8*band + row), code);
+        }
+        return;
+    }
+    uint x = lane % 8, y = (lane % 64) / 8;
+    // Transpose scan-major entropy positions into raster order within each block.
+    for (uint i = lane; i < blocks * 64; i += gl_WorkGroupSize.x)
+        coefficients[i] = (i % 64 == 0) ? int(scratch[values + i/64]) : 0;
+    barrier();
+    uint indices = values + blocks + capacity;
+    for (uint i = lane; i < tokens; i += gl_WorkGroupSize.x) {
+        uint index = (scratch[indices+i/2] >> ((i%2)*16)) & 0xffffu;
+        if (index < blocks * 64) {
+            uint block = index % blocks, scan = index / blocks;
+            coefficients[64 * block + frequency[scan]] = int(scratch[values + blocks + i]);
+        }
+    }
+    barrier();
+    for (uint block = lane/64; block < blocks; block += gl_WorkGroupSize.x/64) {
+        float sum = 0;
+        for (uint u = 0; u < 8; ++u) {
+            uint freq = 8*y + u;
+            float f = float(coefficients[64 * block + freq]) * float(meta[matrix + freq]);
+            sum += f * basis[8*x + u];
+        }
+        horizontal[64 * block + lane%64] = sum * (float(meta[desc + 3]) / 8.0);
+    }
+    barrier();
+
+    for (uint block = lane/64; block < blocks; block += gl_WorkGroupSize.x/64) {
+        float sum = 0;
+        for (uint v = 0; v < 8; ++v) sum += horizontal[64*block + 8*v + x] * basis[8*y + v];
+        uint b = block % perMb;
+        // Figures 6–8: chroma scans blocks down, luma scans across.
+        uvec2 xy = origin + uvec2(block/perMb * mbWidth + 8 * (luma ? b%2 : b/2) + x,
+                                  8 * (luma ? b/2 : b%2) + y);
+        storeCode(xy, sampleCode(sum));
+    }
+}
