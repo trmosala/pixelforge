@@ -15,7 +15,7 @@ pub(super) struct Picture {
     pub chroma: u8,
     pub alpha: u8,
     pub columns: u32,
-    // Two raster-order matrices, then one 15-word descriptor per slice.
+    // Two raster-order matrices, the 15-word slice descriptors, then the color worklist.
     pub metadata: Vec<u32>,
     // Maximum workspace in u32s for the three color components.
     pub scratch: [u32; 3],
@@ -106,7 +106,7 @@ impl Picture {
         let columns = row.len() as u32;
         let rows = height.div_ceil(16);
         let table = take(&mut picture, 2 * (columns * rows) as usize, "slice table")?;
-        metadata.reserve_exact((15 * columns * rows) as usize);
+        metadata.reserve_exact((18 * columns * rows) as usize);
         let mut result = Self {
             width,
             height,
@@ -128,6 +128,18 @@ impl Picture {
         }
         if !picture.is_empty() {
             return Err(Syntax("unclaimed picture bytes"));
+        }
+        // Start the longest entropy cursors first and group streams of similar
+        // length so one long stream does not leave the other lanes idle.
+        let mut buckets: [Vec<u32>; 16] = Default::default();
+        for (slice, desc) in result.metadata[128..].chunks_exact(15).enumerate() {
+            for plane in 0..3 {
+                let bytes = desc[5 + 2 * plane] / 8;
+                buckets[bytes.ilog2() as usize].push(4 * slice as u32 + plane as u32);
+            }
+        }
+        for bucket in buckets.iter().rev() {
+            result.metadata.extend_from_slice(bucket);
         }
         Ok(result)
     }

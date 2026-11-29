@@ -1,6 +1,6 @@
 // One invocation owns the bounded entropy cursor of one slice component.
 #version 450
-layout(local_size_x = 16) in;
+layout(local_size_x = 8) in;
 layout(binding = 0, std430) readonly buffer Packet { uint words[]; };
 layout(binding = 2, std430) buffer Status { uint error; };
 #define COEFFICIENT_ACCESS writeonly
@@ -169,8 +169,14 @@ void alpha(uvec2 origin, uint stride) {
 
 void main() {
     uint slice = gl_GlobalInvocationID.x;
-    uint plane = pc.plane + gl_WorkGroupID.y;
-    if (slice >= pc.slices) return;
+    uint plane = pc.plane;
+    if (plane == 0 && pc.planeBase[1] != 0) {
+        if (slice >= 3 * pc.slices) return;
+        uint job = meta[128 + 15 * pc.slices + slice];
+        plane = job & 3;
+        slice = job / 4;
+        if (plane == 3 || slice >= pc.slices) { atomicMin(error, 0); return; }
+    } else if (slice >= pc.slices) return;
     uint desc = 128 + 15 * slice;
     uint mbs = meta[desc+2], start;
     base = meta[desc + 4 + 2 * plane];

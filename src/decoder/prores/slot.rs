@@ -153,8 +153,8 @@ impl Slot {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gpu.pipeline);
                     d.cmd_dispatch(
                         cmd,
-                        (pic.columns * rows).div_ceil(16),
-                        if i == 3 { 1 } else { batch as u32 },
+                        (pic.columns * rows * if i == 3 { 1 } else { batch as u32 }).div_ceil(8),
+                        1,
                         1,
                     );
                 }
