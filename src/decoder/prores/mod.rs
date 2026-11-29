@@ -107,9 +107,12 @@ impl ProResDecoder {
                 "ProRes frame exceeds device limits".into(),
             ));
         }
-        let data = Buffer::upload(ctx, &pic.words)?;
-        let metadata = Buffer::upload(ctx, &pic.metadata)?;
-        let status = Buffer::upload(ctx, &[u32::MAX])?;
+        let to_device = vk::BufferUsageFlags::TRANSFER_DST;
+        let from_device = vk::BufferUsageFlags::TRANSFER_SRC;
+        let data = Buffer::storage(ctx, pic.words.len(), to_device)?;
+        let metadata = Buffer::storage(ctx, pic.metadata.len(), to_device)?;
+        let status = Buffer::storage(ctx, 1, to_device | from_device)?;
+        let host_status = Buffer::readback(ctx, 1)?;
         let depth = if pic.chroma == 2 { 10 } else { 12 };
         let mut planes = Vec::new();
         for i in 0..(3 + usize::from(pic.alpha != 0)) {
@@ -149,13 +152,19 @@ impl ProResDecoder {
                 )
             })
             .collect();
+        data.record_upload(cmd, &pic.words);
+        metadata.record_upload(cmd, &pic.metadata);
         unsafe {
+            d.cmd_fill_buffer(cmd, status.handle, 0, 4, u32::MAX);
+            let staged = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | access);
             d.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
                 stage,
                 vk::DependencyFlags::empty(),
-                &[],
+                &[staged],
                 &[],
                 &initial,
             );
@@ -227,19 +236,32 @@ impl ProResDecoder {
         unsafe {
             let visible = vk::MemoryBarrier::default()
                 .src_access_mask(access)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::HOST_READ);
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ);
             d.cmd_pipeline_barrier(
                 cmd,
                 stage,
-                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[visible],
                 &[],
                 &[],
             );
+            status.copy_to(cmd, &host_status);
+            let host = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[host],
+                &[],
+                &[],
+            );
         }
         let ready = self.gpu.commands.finish(None)?;
-        let err = status.mapped(|ptr| unsafe { ptr.read() })?;
+        let err = host_status.mapped(|ptr| unsafe { ptr.read() })?;
         if err != u32::MAX {
             return Err(ProResError::Entropy {
                 slice: err / 4,

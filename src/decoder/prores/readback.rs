@@ -19,7 +19,7 @@ impl ProResDecoder {
             .iter()
             .map(|p| (p.extent().width * p.extent().height) as usize)
             .collect();
-        let buffer = Buffer::new(ctx, counts.iter().sum(), vk::BufferUsageFlags::TRANSFER_DST)?;
+        let buffer = Buffer::readback(ctx, counts.iter().sum())?;
         g.begin()?;
         let d = ctx.device();
         let general = vk::ImageLayout::GENERAL;

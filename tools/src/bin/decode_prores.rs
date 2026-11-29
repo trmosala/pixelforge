@@ -49,7 +49,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         data[..4].copy_from_slice(&prefix);
         input.read_exact(&mut data[4..])?;
         let start = Instant::now();
-        let mut frame = decoder.decode(&data)?;
+        let mut frame = decoder
+            .decode(&data)
+            .map_err(|e| format!("frame {}: {e}", times.len()))?;
         times.push(start.elapsed().as_secs_f64() * 1000.0);
         if let Some(out) = &mut out {
             for (mut plane, info) in decoder

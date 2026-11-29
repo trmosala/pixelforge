@@ -152,6 +152,17 @@ void main() {
     uint slice = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint desc = 128 + 12 * slice, lane = gl_LocalInvocationIndex;
     uint mbs = meta[desc + 2];
+    base = meta[desc + 4 + 2 * pc.plane];
+    limit = meta[desc + 5 + 2 * pc.plane];
+    pos = 0;
+    // Guard shared-array and packet addressing even if a descriptor is invalid.
+    uint available = uint(words.length());
+    if (mbs == 0 || mbs > 8 || (mbs & (mbs - 1)) != 0 ||
+        limit == 0 || limit > 65535u * 8 || base > available ||
+        (limit + 31) / 32 > available - base) {
+        if (lane == 0) atomicMin(error, 4 * slice + pc.plane);
+        return;
+    }
     uvec2 origin = uvec2(meta[desc], meta[desc + 1]) * 16;
     bool luma = pc.plane == 0;
     uint perMb = luma || pc.chroma == 3 ? 4 : 2;
@@ -161,9 +172,6 @@ void main() {
     }
     barrier();
     if (lane == 0) {
-        base = meta[desc + 4 + 2 * pc.plane];
-        limit = meta[desc + 5 + 2 * pc.plane];
-        pos = 0;
         if (pc.plane == 3) alpha(origin, 16 * mbs);
         else entropy(blocks);
         if (!valid) atomicMin(error, 4 * slice + pc.plane);

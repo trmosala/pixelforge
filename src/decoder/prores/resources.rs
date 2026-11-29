@@ -15,13 +15,52 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
-    pub fn new(context: &VideoContext, count: usize, usage: vk::BufferUsageFlags) -> Result<Self> {
+    const COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+        vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+            | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+    );
+
+    pub fn readback(context: &VideoContext, count: usize) -> Result<Self> {
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        // Prefer cached host memory for the CPU's sequential plane reads.
+        match Self::allocate(
+            context,
+            count,
+            usage,
+            Self::COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+        ) {
+            Err(PixelForgeError::NoSuitableDevice(_)) => {
+                Self::allocate(context, count, usage, Self::COHERENT)
+            }
+            other => other,
+        }
+    }
+
+    pub fn storage(
+        context: &VideoContext,
+        count: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self> {
+        Self::allocate(
+            context,
+            count,
+            usage | vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+    }
+
+    fn allocate(
+        context: &VideoContext,
+        count: usize,
+        usage: vk::BufferUsageFlags,
+        properties: vk::MemoryPropertyFlags,
+    ) -> Result<Self> {
         let (handle, memory) = video::create_buffer(
             context.device(),
             context.memory_properties(),
             (count * 4) as u64,
             usage,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            properties,
         )?;
         Ok(Self {
             context: context.clone(),
@@ -31,15 +70,38 @@ impl Buffer {
         })
     }
 
-    pub fn upload(context: &VideoContext, words: &[u32]) -> Result<Self> {
-        let buffer = Self::new(context, words.len(), vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        buffer.mapped(|ptr| unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), ptr, words.len())
-        })?;
-        Ok(buffer)
+    /// Record the words into the command buffer. Vulkan copies the bytes
+    /// during recording; each update is a multiple of four and at most 64 KiB.
+    pub fn record_upload(&self, cmd: vk::CommandBuffer, words: &[u32]) {
+        debug_assert_eq!(self.count, words.len());
+        const WORDS_PER_UPDATE: usize = 65536 / 4;
+        for (i, block) in words.chunks(WORDS_PER_UPDATE).enumerate() {
+            // Every bit pattern in a u32 is initialized and can be read as bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    block.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(block),
+                )
+            };
+            unsafe {
+                self.context
+                    .device()
+                    .cmd_update_buffer(cmd, self.handle, (i * 65536) as u64, bytes)
+            };
+        }
     }
 
-    /// Private synchronous mappings; a GPU writer must have completed before reading.
+    pub fn copy_to(&self, cmd: vk::CommandBuffer, dst: &Self) {
+        debug_assert_eq!(self.count, dst.count);
+        let copy = vk::BufferCopy::default().size(self.count as u64 * 4);
+        unsafe {
+            self.context
+                .device()
+                .cmd_copy_buffer(cmd, self.handle, dst.handle, &[copy])
+        };
+    }
+
+    /// Private synchronous mappings. A GPU writer must have completed before reading.
     pub fn mapped<T>(&self, f: impl FnOnce(*mut u32) -> T) -> Result<T> {
         let d = self.context.device();
         let ptr = unsafe {
