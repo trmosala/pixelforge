@@ -166,3 +166,81 @@ impl Picture {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A 1x1 422 picture with implicit matrices, one macroblock, zero DC/AC.
+    fn packet() -> Vec<u8> {
+        let mut data = vec![0; 50];
+        data[..4].copy_from_slice(&50u32.to_be_bytes());
+        data[4..8].copy_from_slice(b"icpf");
+        data[9] = 20;
+        data[17] = 1;
+        data[19] = 1;
+        data[20] = 0x80;
+        data[28] = 8 << 3;
+        data[32] = 22;
+        data[37] = 12;
+        data[38..].copy_from_slice(&[6 << 3, 1, 0, 2, 0, 2, 0x82, 0x30, 0x82, 0, 0x82, 0]);
+        data
+    }
+
+    #[test]
+    fn structural_bounds_precede_upload() {
+        let valid = packet();
+        let p = Picture::parse(&valid).unwrap();
+        assert_eq!(p.metadata[..128], [4; 128]);
+        assert_eq!(p.columns, 1);
+        for n in 0..valid.len() {
+            assert!(Picture::parse(&valid[..n]).is_err());
+        }
+        for (offset, value) in [
+            (9, 19),
+            (11, 2),
+            (16, 255),
+            (19, 0),
+            (20, 0),
+            (20, 0x84),
+            (25, 3),
+            (27, 2),
+            (28, 7 << 3),
+            (32, 23),
+            (37, 11),
+            (37, 13),
+            (38, 5 << 3),
+            (39, 0),
+            (39, 225),
+            (41, 7),
+            (43, 0),
+        ] {
+            let mut d = valid.clone();
+            d[offset] = value;
+            assert!(Picture::parse(&d).is_err(), "offset {offset}");
+        }
+        for tag in [b"prrf", b"aprn", b"aprh"] {
+            let mut raw = valid.clone();
+            raw[4..8].copy_from_slice(tag);
+            assert!(matches!(Picture::parse(&raw), Err(Identifier)));
+        }
+    }
+
+    #[test]
+    fn inherited_matrix_extensions_and_stuffing() {
+        let mut d = packet();
+        d[9] = 85;
+        d[27] = 2;
+        d.splice(28..28, [11; 65]);
+        d.extend([0; 3]);
+        let length = (d.len() as u32).to_be_bytes();
+        d[..4].copy_from_slice(&length);
+        let p = Picture::parse(&d).unwrap();
+        assert_eq!(p.metadata[..128], [11; 128]);
+        *d.last_mut().unwrap() = 1;
+        assert!(Picture::parse(&d).is_err());
+        *d.last_mut().unwrap() = 0;
+        d[28] = 0;
+        assert!(Picture::parse(&d).is_err());
+    }
+}
