@@ -184,7 +184,6 @@ fn run(
     while !pending.is_empty() {
         drain(&mut pending, &mut output)?;
     }
-    drop(drain);
     drop(output);
 
     if encoder.rate_control() != (RateControl::Cbr { bitrate: HIGH }) {

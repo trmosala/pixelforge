@@ -211,7 +211,6 @@ fn run_codec(
         drain_one(&mut pending, &mut output_file, &mut recovery_is_key)?;
     }
     drop(output_file);
-    drop(drain_one);
 
     // One packet is marked as the recovery frame; without B-frames, the
     // frame submitted right after the invalidation.

@@ -101,7 +101,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(frame) = pollster::block_on(decoder.next_frame())? {
         on_frame(frame)?;
     }
-    drop(on_frame);
 
     let elapsed = start.elapsed();
     println!(
