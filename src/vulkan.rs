@@ -67,6 +67,7 @@ pub struct VideoContextBuilder {
     /// that adopts a caller's device assumes they were not enabled.
     unified_image_layouts: Option<bool>,
     queues: QueueOverrides,
+    device_owner: Option<Box<dyn Send + Sync>>,
 }
 
 impl Default for VideoContextBuilder {
@@ -86,6 +87,7 @@ impl VideoContextBuilder {
             required_decode_codecs: Vec::new(),
             unified_image_layouts: None,
             queues: QueueOverrides::default(),
+            device_owner: None,
         }
     }
 
@@ -162,6 +164,13 @@ impl VideoContextBuilder {
     /// device. See [`Self::with_transfer_queue`]. Ignored by [`Self::build`].
     pub fn with_compute_queue(mut self, queue: DeviceQueue) -> Self {
         self.queues.compute = Some(queue);
+        self
+    }
+
+    /// Keep the host's instance/device owner alive through all adopted resources,
+    /// including a pending submission retained after a failed completion wait.
+    pub fn with_device_owner(mut self, owner: impl Send + Sync + 'static) -> Self {
+        self.device_owner = Some(Box::new(owner));
         self
     }
 
@@ -744,6 +753,7 @@ struct VideoContextInner {
     /// instance. A context adopted from a caller's device borrows them and
     /// destroys neither.
     owns_device: bool,
+    _device_owner: Option<Box<dyn Send + Sync>>,
     /// Semaphores whose owners are gone but which a submission may still be
     /// waiting on, destroyed with the context. See
     /// [`VideoContext::retire_semaphore`].
@@ -796,6 +806,13 @@ impl VideoContext {
     /// Get the Vulkan device.
     pub fn device(&self) -> &ash::Device {
         &self.inner.device
+    }
+
+    /// Exclude context submissions and queue-idle waits while the host accesses
+    /// this queue directly (including a device-wide idle operation). Acquire
+    /// each distinct queue once; calling a context submit while locked deadlocks.
+    pub fn lock_queue(&self, queue: vk::Queue) -> std::sync::MutexGuard<'_, ()> {
+        self.inner.queue_locks.lock(queue)
     }
 
     /// `vkQueueSubmit` on one of this context's queues, under the queue's lock.
@@ -1576,6 +1593,7 @@ impl VideoContext {
                 has_unified_image_layouts: has_unified_layouts,
                 external,
                 owns_device: true,
+                _device_owner: None,
                 retired_semaphores: Default::default(),
                 debug_messenger,
             }),
