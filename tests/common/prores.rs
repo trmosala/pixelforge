@@ -23,7 +23,7 @@ pub fn flat(alpha_bits: u8, value: u16) -> Vec<u8> {
         0x82,
         0x30,
     ];
-    for bits in alpha.as_bytes().chunks_exact(8) {
+    for bits in alpha.as_bytes().as_chunks::<8>().0 {
         slice.push(u8::from_str_radix(std::str::from_utf8(bits).unwrap(), 2).unwrap());
     }
     let mut packet = vec![0; 38];
