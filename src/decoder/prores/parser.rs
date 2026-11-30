@@ -132,7 +132,12 @@ impl Picture {
         // Start the longest entropy cursors first and group streams of similar
         // length so one long stream does not leave the other lanes idle.
         let mut buckets: [Vec<u32>; 16] = Default::default();
-        for (slice, desc) in result.metadata[128..].chunks_exact(15).enumerate() {
+        for (slice, desc) in result.metadata[128..]
+            .as_chunks::<15>()
+            .0
+            .iter()
+            .enumerate()
+        {
             for plane in 0..3 {
                 let bytes = desc[5 + 2 * plane] / 8;
                 buckets[bytes.ilog2() as usize].push(4 * slice as u32 + plane as u32);
