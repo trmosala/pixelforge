@@ -203,3 +203,34 @@ fn queued_results_own_images_and_errors_in_submission_order() -> TestResult {
     assert_eq!(ProResDecoder::new(ctx)?.download(&mut held)?[3], [37; 13]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan compute"]
+fn a_held_playback_queue_reuses_pooled_images() -> TestResult {
+    common::init_logging();
+    let ctx = VideoContextBuilder::new()
+        .enable_validation(std::env::var_os("PIXELFORGE_VALIDATION").is_some())
+        .build()?;
+    let mut decoder = ProResDecoder::new(ctx)?;
+    // Five finished frames stay held while one is received and one is in flight.
+    let mut held = std::collections::VecDeque::new();
+    let mut images = std::collections::HashSet::new();
+    assert!(decoder.try_submit(&flat(8, 1))?);
+    for value in 2..40 {
+        assert!(decoder.try_submit(&flat(8, value))?);
+        let frame = decoder.receive()?.unwrap();
+        // A set outside the pool is freed with its frame, so every image seen while
+        // an earlier one is still alive is distinct only if the pool handed it out.
+        images.insert(frame.planes()[0].image());
+        held.push_back(frame);
+        if held.len() > 5 {
+            held.pop_front();
+        }
+    }
+    assert!(
+        images.len() <= 8,
+        "{} plane sets for 38 frames",
+        images.len()
+    );
+    Ok(())
+}

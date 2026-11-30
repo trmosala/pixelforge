@@ -41,10 +41,12 @@ impl Images {
             };
             planes.push(ProResPlane::new(ctx, width, pic.height, bits, families)?);
         }
+        tracing::debug!(cached = self.0.len(), "allocating a ProRes plane set");
         let planes: Arc<[_]> = planes.into();
-        // Two cached frames cover the common previous/current presentation pair.
+        // Each of the two slots sees every other frame. Four cached sets per slot cover
+        // a player holding a three-frame queue, the shown pair and both in-flight frames.
         // Extra simultaneously held frames are owned solely by their caller.
-        if self.0.len() < 2 {
+        if self.0.len() < 4 {
             self.0.push(planes.clone());
         }
         Ok(planes)
