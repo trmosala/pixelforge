@@ -214,13 +214,6 @@ impl AdoptPlan {
     ) -> Result<Self> {
         let encode_codecs = &builder.required_encode_codecs;
         let decode_codecs = &builder.required_decode_codecs;
-        if encode_codecs.is_empty() && decode_codecs.is_empty() {
-            return Err(PixelForgeError::InvalidInput(
-                "an adopted device needs at least one codec, asked for with require_encode or \
-                 require_decode"
-                    .to_string(),
-            ));
-        }
         let encode = (!encode_codecs.is_empty())
             .then(|| {
                 EncodePlan::new(
@@ -239,7 +232,32 @@ impl AdoptPlan {
         let (transfer, compute) = match (&encode, &decode) {
             (Some(e), _) => (e.families.transfer, e.families.compute),
             (None, Some(d)) => (d.transfer, d.compute),
-            (None, None) => unreachable!("a codec was asked for"),
+            (None, None) => {
+                // Compute-only consumers (e.g. ProRes) need no video queue or codec extension.
+                let compute = builder.queues.compute.ok_or_else(|| {
+                    PixelForgeError::InvalidInput(
+                        "compute-only adoption requires an explicit compute queue".into(),
+                    )
+                })?;
+                let transfer = builder.queues.transfer.unwrap_or(compute);
+                queues::resolve(
+                    instance,
+                    physical_device,
+                    "compute",
+                    Some(compute),
+                    compute.family,
+                    vk::QueueFlags::COMPUTE,
+                )?;
+                queues::resolve(
+                    instance,
+                    physical_device,
+                    "transfer",
+                    Some(transfer),
+                    transfer.family,
+                    vk::QueueFlags::TRANSFER,
+                )?;
+                (transfer.family, compute.family)
+            }
         };
         Ok(Self {
             unified_image_layouts: decode.is_some()
@@ -272,6 +290,12 @@ impl AdoptPlan {
             .as_ref()
             .map(EncodePlan::extensions)
             .unwrap_or_default();
+        if self.encode.is_none() && self.decode.is_none() {
+            names.extend([
+                ash::khr::timeline_semaphore::NAME,
+                ash::khr::synchronization2::NAME,
+            ]);
+        }
         if self.decode.is_some() {
             names.extend(decode_extension_names(&self.decode_codecs));
         }
@@ -302,8 +326,9 @@ impl AdoptPlan {
 impl VideoContextBuilder {
     /// What a caller-created device must provide for pixelforge to work on
     /// it, for the codecs asked for with [`Self::require_encode`] and
-    /// [`Self::require_decode`]. At least one codec must be asked for, and
-    /// the device must support every one.
+    /// [`Self::require_decode`]. For compute-only adoption, select a compute queue with
+    /// [`Self::with_compute_queue`] and omit codecs. Transfers use the same
+    /// queue unless explicitly overridden.
     ///
     /// Use this when you already have your own Vulkan device (a renderer's, or
     /// one a game created) and want to encode images that live on it, or
@@ -391,7 +416,11 @@ impl VideoContextBuilder {
             &instance,
             physical_device,
             "transfer",
-            overrides.transfer,
+            overrides.transfer.or_else(|| {
+                (plan.encode.is_none() && plan.decode.is_none())
+                    .then_some(overrides.compute)
+                    .flatten()
+            }),
             plan.transfer,
             vk::QueueFlags::TRANSFER,
         )?;
@@ -470,6 +499,7 @@ impl VideoContextBuilder {
                 has_unified_image_layouts: declared_unified_image_layouts,
                 external: encode_plan.map(|e| e.external).unwrap_or_default(),
                 owns_device: false,
+                _device_owner: self.device_owner,
                 retired_semaphores: Default::default(),
                 // The caller owns the instance; reporting is theirs to set up.
                 debug_messenger: None,

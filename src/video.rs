@@ -74,7 +74,7 @@ pub(crate) fn resolve_sharing_mode(families: &[u32]) -> (Vec<u32>, vk::SharingMo
     }
 }
 
-fn allocate_and_bind_image_memory(
+pub(crate) fn allocate_and_bind_image_memory(
     context: &VideoContext,
     image: vk::Image,
 ) -> Result<vk::DeviceMemory> {
@@ -747,4 +747,57 @@ impl SlotSync {
         self.busy.lock().unwrap()[index] = false;
         self.cv.notify_all();
     }
+}
+
+/// Create a buffer with associated memory.
+pub(crate) fn create_buffer(
+    device: &ash::Device,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    size: vk::DeviceSize,
+    usage: vk::BufferUsageFlags,
+    properties: vk::MemoryPropertyFlags,
+) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+    let buffer_info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+
+    let buffer = unsafe { device.create_buffer(&buffer_info, None) }
+        .map_err(PixelForgeError::vk("vkCreateBuffer"))?;
+
+    let mem_requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+
+    let Some(memory_type_index) = find_memory_type(
+        memory_properties,
+        mem_requirements.memory_type_bits,
+        properties,
+    ) else {
+        unsafe { device.destroy_buffer(buffer, None) };
+        return Err(PixelForgeError::NoSuitableDevice(format!(
+            "No suitable memory type for buffer with properties {:?}",
+            properties
+        )));
+    };
+
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(mem_requirements.size)
+        .memory_type_index(memory_type_index);
+
+    let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(PixelForgeError::vulkan("vkAllocateMemory", e));
+        }
+    };
+
+    if let Err(e) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        unsafe {
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+        }
+        return Err(PixelForgeError::vulkan("vkBindBufferMemory", e));
+    }
+
+    Ok((buffer, memory))
 }

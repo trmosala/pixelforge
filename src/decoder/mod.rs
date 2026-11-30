@@ -7,6 +7,9 @@
 //! which the decoder frames itself using the codec's own rules (Annex B start
 //! codes for H.264/H.265, OBU temporal units for AV1). See [`Framing`].
 //!
+//! Frame-aligned Apple ProRes uses [`prores::ProResDecoder`] on the context's
+//! compute queue and delivers independent integer images for each component.
+//!
 //! # Design
 //!
 //! - **Asynchronous**: [`DecodeSink::decode`] records and submits without
@@ -718,3 +721,5 @@ impl Future for NextFrame<'_> {
         }
     }
 }
+
+pub mod prores;

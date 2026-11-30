@@ -41,6 +41,9 @@ impl Drop for AppDevice {
     }
 }
 
+#[path = "common/prores.rs"]
+mod prores_fixture;
+
 fn validation_requested() -> bool {
     std::env::var("PIXELFORGE_VALIDATION").is_ok()
 }
@@ -203,6 +206,18 @@ fn decode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
         app.device.clone(),
     )?;
     let actual = decode_all(&context, &stream)?;
+    // A compute decoder must also work with just the extensions and spare
+    // queues this application reserved for decoding.
+    {
+        let mut prores = pixelforge::decoder::prores::ProResDecoder::new(context.clone())?;
+        let mut frame = prores.decode(&prores_fixture::flat(16, 0x4567))?;
+        let samples = prores.download(&mut frame)?;
+        assert_eq!(
+            samples[..3],
+            [vec![2048; 13], vec![2048; 13], vec![2048; 13]]
+        );
+        assert_eq!(samples[3], vec![0x4567; 13]);
+    }
     drop(context);
 
     assert_eq!(actual.len(), expected.len(), "frame count");

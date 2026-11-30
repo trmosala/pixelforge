@@ -1,0 +1,199 @@
+// One invocation owns the bounded entropy cursor of one slice component.
+#version 450
+layout(local_size_x = 8) in;
+layout(binding = 0, std430) readonly buffer Packet { uint words[]; };
+layout(binding = 2, std430) buffer Status { uint error; };
+#define COEFFICIENT_ACCESS writeonly
+#include "prores_common.glsl"
+
+// Word loads may straddle component boundaries. Only the validated bit range
+// participates in a symbol or the end-of-component stuffing check.
+uint base, limit, pos;
+bool valid = true;
+uint wordAt(uint index) {
+    uint w = words[index];
+    return (w << 24) | ((w & 0xff00u) << 8) | ((w >> 8) & 0xff00u) | (w >> 24);
+}
+uint cachedIndex = 0xffffffffu;
+uvec2 cachedWords;
+uint windowBits() {
+    if (pos >= limit) return 0;
+    uint i = pos / 32, shift = pos % 32;
+    if (i != cachedIndex) {
+        cachedWords.x = wordAt(base + i);
+        cachedWords.y = i + 1 < (limit + 31)/32 ? wordAt(base + i + 1) : 0;
+        cachedIndex = i;
+    }
+    uint value = cachedWords.x << shift;
+    if (shift != 0) value |= cachedWords.y >> (32 - shift);
+    return value & (0xffffffffu << (32u - min(limit - pos, 32u)));
+}
+uint readBits(uint count) {
+    if (count > limit - pos || count > 31) { valid = false; return 0; }
+    if (count == 0) return 0;
+    uint result = windowBits() >> (32 - count);
+    pos += count;
+    return result;
+}
+
+// RDD 36 section 7.1.1.1. The triple is (lastRiceQ, kRice, kExp).
+// -1 for lastRiceQ selects the pure exponential code.
+// Decode one VLC against a 32-bit lookahead. A length over 32 requests
+// the checked slow path, which can span two lookaheads.
+uvec2 vlc(uint bits, ivec3 book) {
+    int q = 31 - findMSB(bits);
+    if (q > 20) return uvec2(0, 64);
+    int groups = book.x + 1;
+    uint suffix = q < groups ? uint(book.y) : uint(q - groups + book.z);
+    uint length = uint(q + 1) + suffix;
+    uint prefix = q < groups ? uint(q << book.y)
+        : uint(groups << book.y) + (1u << suffix) - (1u << book.z);
+    return uvec2(prefix + ((bits >> ((32u - length) & 31u)) & ((1u << suffix)-1)), length);
+}
+uint symbol(ivec3 book) {
+    uint bits = windowBits();
+    uvec2 code = vlc(bits, book);
+    if (code.y > limit - pos || code.y == 64) { valid = false; return 0; }
+    if (code.y > 32) {
+        uint prefixLength = 32u - uint(findMSB(bits));
+        pos += prefixLength;
+        uint suffix = code.y - prefixLength;
+        return uint((book.x+1) << book.y) + (1u << suffix) - (1u << book.z) + readBits(suffix);
+    }
+    pos += code.y;
+    return code.x;
+}
+ivec3 expBook(int order) { return ivec3(-1, 0, order); }
+// RDD 36 Tables 9, 10 and 11.
+ivec3 dcBook(int previous) {
+    int magnitude = abs(previous);
+    if (magnitude == 2) return ivec3(1,2,3);
+    return expBook(min(magnitude, 3));
+}
+// Two-bit packed columns of RDD 36 tables 10 and 11: Rice group count,
+// Rice order and exponential order for previous values 0..15 (saturating).
+ivec3 runBook(uint previous) {
+    uint shift = min(previous, 15u) * 2;
+    return ivec3((uvec3(0x2a8afu, 0x15400u, 0x9556a855u) >> shift) & 3u) - ivec3(1,0,0);
+}
+ivec3 levelBook(uint previous) {
+    uint shift = min(previous, 15u) * 2;
+    return ivec3((uvec3(0x3bu, 0x0u, 0xaaaa5516u) >> shift) & 3u) - ivec3(1,0,0);
+}
+int signedSymbol(uint n) { return (n & 1) == 0 ? int(n / 2) : -int(n / 2 + 1); }
+
+void entropy(uint blocks, uint start, uint capacity) {
+    int dc = signedSymbol(symbol(expBook(5)));
+    uint values = start + 1;
+    scratch[values] = uint(dc);
+    int previousDiff = 3;
+    for (uint i = 1; i < blocks && valid; ++i) {
+        int difference = signedSymbol(symbol(dcBook(previousDiff)));
+        if (previousDiff < 0) difference = -difference;
+        previousDiff = difference;
+        dc += difference;
+        if (abs(dc) > 65535) valid = false;
+        scratch[values+i] = uint(dc);
+    }
+    uint indices = values + blocks + capacity, tokens = 0, low = 0;
+    uint previousRun = 4, previousLevel = 1, n = blocks;
+    while (n < blocks * 64 && valid) {
+        uint bits = windowBits();
+        if (bits == 0 && limit - pos <= 31) break;
+        ivec3 runCode = runBook(previousRun), levelCode = levelBook(previousLevel);
+        uvec2 run = vlc(bits, runCode);
+        uvec2 level = vlc(bits << (run.y & 31u), levelCode);
+        uint length = run.y + level.y + 1;
+        uint sign;
+        if (length <= 32 && length <= limit - pos) {
+            previousRun = run.x;
+            previousLevel = level.x;
+            sign = (bits >> (32u - length)) & 1u;
+            pos += length;
+        } else {
+            previousRun = symbol(runCode);
+            previousLevel = symbol(levelCode);
+            sign = readBits(1);
+        }
+        if (previousRun >= blocks * 64 - n) { valid = false; break; }
+        n += previousRun;
+        int magnitude = int(previousLevel + 1);
+        if (tokens >= capacity) { valid = false; break; }
+        scratch[values + blocks + tokens] = uint(sign == 0 ? magnitude : -magnitude);
+        if ((tokens & 1) == 0) low = n;
+        else scratch[indices + tokens/2] = low | (n << 16);
+        ++tokens;
+        ++n;
+    }
+    if ((tokens & 1) != 0) scratch[indices+tokens/2] = low;
+    scratch[start] = tokens;
+    if (limit - pos > 31 || windowBits() != 0) valid = false;
+}
+
+// RDD 36 Tables 12–14. Scan across all macroblocks in this slice row.
+void alpha(uvec2 origin, uint stride) {
+    uint bits = pc.alphaType == 1 ? 8 : 16;
+    int mask = (1 << bits) - 1, value = -1;
+    uvec2 extent = uvec2(imageSize(planeImage));
+    uint count = stride * min(16u, extent.y - origin.y);
+    uint n = 0;
+    // Some encoders code the entire final macroblock row. Accept exactly
+    // the visible or padded sample count, and crop all stores to the image.
+    uint padded = stride * 16;
+    while (valid && n < padded) {
+        if (n == count && limit - pos <= 7 && windowBits() == 0) break;
+        if (readBits(1) != 0) value = (value + int(readBits(bits))) & mask;
+        else {
+            int magnitude = 1 + int(readBits(bits == 8 ? 3 : 6));
+            // Masking both encodings is equivalent for conforming differences
+            // (7.1.2) and handles encoders that use short codes across wrap.
+            value = (value + (readBits(1) == 0 ? magnitude : -magnitude)) & mask;
+        }
+        uint run = 1;
+        if (readBits(1) == 0) {
+            uint shortRun = readBits(4);
+            if (shortRun == 0) {
+                uint longRun = readBits(11);
+                if (longRun < 16) { valid = false; return; }
+                run += longRun;
+            } else run += shortRun;
+        }
+        if (run > padded - n) { valid = false; return; }
+        for (uint end = n + run; n < end; ++n) {
+            uvec2 xy = origin + uvec2(n % stride, n / stride);
+            if (all(lessThan(xy, extent))) imageStore(planeImage, ivec2(xy), uvec4(uint(value)));
+        }
+    }
+    if ((n != count && n != padded) || limit - pos > 7 || windowBits() != 0) valid = false;
+}
+
+void main() {
+    uint slice = gl_GlobalInvocationID.x;
+    uint plane = pc.plane;
+    if (plane == 0 && pc.planeBase[1] != 0) {
+        if (slice >= 3 * pc.slices) return;
+        uint job = meta[128 + 15 * pc.slices + slice];
+        plane = job & 3;
+        slice = job / 4;
+        if (plane == 3 || slice >= pc.slices) { atomicMin(error, 0); return; }
+    } else if (slice >= pc.slices) return;
+    uint desc = 128 + 15 * slice;
+    uint mbs = meta[desc+2], start;
+    base = meta[desc + 4 + 2 * plane];
+    limit = meta[desc + 5 + 2 * plane];
+    pos = (base % 4u) * 8;
+    base /= 4;
+    uint available = uint(words.length());
+    uint blocks = mbs * (plane == 0 || pc.chroma == 3 ? 4 : 2), capacity;
+    if (mbs == 0 || mbs > 8 || (mbs & (mbs - 1)) != 0 ||
+        limit == 0 || limit > 65535u * 8 || base > available ||
+        (pos + limit + 31) / 32 > available - base ||
+        (plane != 3 && !workspace(desc, plane, blocks, start, capacity))) {
+        atomicMin(error, 4 * slice + plane);
+        return;
+    }
+    limit += pos;
+    if (plane == 3) alpha(uvec2(meta[desc], meta[desc + 1]) * 16, 16 * mbs);
+    else entropy(blocks, start, capacity);
+    if (!valid) atomicMin(error, 4 * slice + plane);
+}

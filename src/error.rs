@@ -5,6 +5,10 @@ use thiserror::Error;
 /// Main error type for PixelForge operations.
 #[derive(Error, Debug)]
 pub enum PixelForgeError {
+    /// Invalid or unsupported Apple ProRes bitstream.
+    #[error(transparent)]
+    ProRes(#[from] crate::decoder::prores::ProResError),
+
     /// Vulkan instance creation failed.
     #[error("Failed to create Vulkan instance: {0}")]
     InstanceCreation(String),
