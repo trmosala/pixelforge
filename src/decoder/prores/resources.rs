@@ -89,30 +89,6 @@ impl Buffer {
         })
     }
 
-    /// Record the words into the command buffer. Vulkan copies the bytes
-    /// during recording; each update is a multiple of four and at most 64 KiB.
-    pub fn record_upload(&self, cmd: vk::CommandBuffer, words: &[u32]) {
-        // Every stored u32 is initialized and can be read as bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
-        };
-        self.record_bytes(cmd, bytes);
-    }
-
-    pub fn record_bytes(&self, cmd: vk::CommandBuffer, bytes: &[u8]) {
-        debug_assert!(bytes.len().div_ceil(4) <= self.count);
-        let aligned = bytes.len() & !3;
-        let d = self.context.device();
-        for (i, chunk) in bytes[..aligned].chunks(65536).enumerate() {
-            unsafe { d.cmd_update_buffer(cmd, self.handle, (i * 65536) as u64, chunk) };
-        }
-        if aligned != bytes.len() {
-            let mut tail = [0; 4];
-            tail[..bytes.len() - aligned].copy_from_slice(&bytes[aligned..]);
-            unsafe { d.cmd_update_buffer(cmd, self.handle, aligned as u64, &tail) };
-        }
-    }
-
     pub fn copy_to(&self, cmd: vk::CommandBuffer, dst: &Self) {
         debug_assert_eq!(self.count, dst.count);
         let copy = vk::BufferCopy::default().size(self.count as u64 * 4);
@@ -146,6 +122,100 @@ impl Drop for Buffer {
         unsafe {
             self.context.device().destroy_buffer(self.handle, None);
             self.context.device().free_memory(self.memory, None);
+        }
+    }
+}
+
+/// One coherently mapped transfer source, used only while the slot is idle.
+pub(super) struct Upload {
+    buffer: Buffer,
+    mapped: std::ptr::NonNull<u8>,
+}
+
+// The pointer addresses a Vulkan mapping owned by the buffer, independent of
+// the host thread. Writing requires exclusive access to an idle slot.
+unsafe impl Send for Upload {}
+
+impl Upload {
+    pub fn reserve<'a>(
+        slot: &'a mut Option<Self>,
+        context: &VideoContext,
+        count: usize,
+    ) -> Result<&'a mut Self> {
+        if slot
+            .as_ref()
+            .is_none_or(|upload| upload.buffer.count < count)
+        {
+            let capacity = count.next_multiple_of(16384);
+            let buffer = Buffer::allocate(
+                context,
+                capacity,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                Buffer::COHERENT,
+            )?;
+            let mapped = unsafe {
+                context.device().map_memory(
+                    buffer.memory,
+                    0,
+                    (capacity * 4) as u64,
+                    vk::MemoryMapFlags::empty(),
+                )
+            }
+            .map_err(PixelForgeError::vk("vkMapMemory"))?;
+            *slot = Some(Self {
+                buffer,
+                mapped: std::ptr::NonNull::new(mapped.cast()).expect("successful Vulkan mapping"),
+            });
+        }
+        Ok(slot.as_mut().expect("initialized above"))
+    }
+
+    pub fn stage(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        packet: &[u8],
+        metadata: &[u32],
+        data: &Buffer,
+        descriptors: &Buffer,
+    ) {
+        let packet_size = packet.len().next_multiple_of(4);
+        let metadata_size = std::mem::size_of_val(metadata);
+        assert!(packet_size + metadata_size <= self.buffer.count * 4);
+        let dst = self.mapped.as_ptr();
+        // The slot fence has completed before reuse. Coherent host writes
+        // become available to the transfer commands at queue submission.
+        unsafe {
+            std::ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
+            dst.add(packet.len())
+                .write_bytes(0, packet_size - packet.len());
+            std::ptr::copy_nonoverlapping(
+                metadata.as_ptr().cast::<u8>(),
+                dst.add(packet_size),
+                metadata_size,
+            );
+            let d = self.buffer.context.device();
+            let packet_copy = vk::BufferCopy::default().size(packet_size as u64);
+            d.cmd_copy_buffer(cmd, self.buffer.handle, data.handle, &[packet_copy]);
+            let metadata_copy = vk::BufferCopy::default()
+                .src_offset(packet_size as u64)
+                .size(metadata_size as u64);
+            d.cmd_copy_buffer(
+                cmd,
+                self.buffer.handle,
+                descriptors.handle,
+                &[metadata_copy],
+            );
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        unsafe {
+            self.buffer
+                .context
+                .device()
+                .unmap_memory(self.buffer.memory);
         }
     }
 }

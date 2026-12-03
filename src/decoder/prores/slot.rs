@@ -1,5 +1,5 @@
 //! All mutable GPU resources for one pending picture.
-use super::*;
+use super::{resources::Upload, *};
 use std::time::Instant;
 
 pub(super) struct Submission {
@@ -10,6 +10,7 @@ pub(super) struct Submission {
 pub(super) struct Slot {
     gpu: Pipeline,
     packet: Option<Buffer>,
+    upload: Option<Upload>,
     metadata: Option<Buffer>,
     scratch: Option<Buffer>,
     status: Buffer,
@@ -23,6 +24,7 @@ impl Slot {
         Ok(Self {
             profile: profile::Profile::new(&context)?,
             packet: None,
+            upload: None,
             metadata: None,
             scratch: None,
             status: Buffer::storage(
@@ -74,6 +76,7 @@ impl Slot {
             [0; 3]
         };
         let packet_words = packet.len().div_ceil(4);
+        let upload = Upload::reserve(&mut self.upload, ctx, packet_words + pic.metadata.len())?;
         let data = Buffer::reserve(&mut self.packet, ctx, packet_words)?;
         let metadata = Buffer::reserve(&mut self.metadata, ctx, pic.metadata.len())?;
         let scratch = Buffer::reserve(&mut self.scratch, ctx, scratch_words as usize)?;
@@ -112,8 +115,7 @@ impl Slot {
             p.stamp(cmd, 0);
         }
         let upload_start = stamp();
-        data.record_bytes(cmd, packet);
-        metadata.record_upload(cmd, &pic.metadata);
+        upload.stage(cmd, packet, &pic.metadata, data, metadata);
         let upload_record_us = upload_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
         unsafe {
             d.cmd_fill_buffer(cmd, status.handle, 0, 4, u32::MAX);
