@@ -47,3 +47,4 @@ if __name__ == "__main__":
     generate(directory, "aw-hq", 3, "prores_aw", 190, 54, 6)
     for bits in (8, 16):
         generate(directory, f"alpha-{bits}", 4, "prores_ks", 131, 32, 4, bits)
+        generate(directory, f"xq-alpha-{bits}", 5, "prores_ks", 98, 54, 4, bits)
