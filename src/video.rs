@@ -264,6 +264,19 @@ pub(crate) fn classify_video_query(call: &'static str, result: vk::Result) -> Re
     }
 }
 
+/// Whether `vkGetPhysicalDeviceVideoCapabilitiesKHR` says the profile is
+/// supported. `VK_INCOMPLETE` is not a result of that call: a driver that
+/// returns it gave no capabilities, which is a failure and not a missing
+/// profile. Only a format enumeration is asked again.
+pub(crate) fn profile_is_supported(result: vk::Result) -> Result<bool> {
+    const CALL: &str = "vkGetPhysicalDeviceVideoCapabilitiesKHR";
+    match classify_video_query(CALL, result)? {
+        VideoQuery::Supported => Ok(true),
+        VideoQuery::NotSupported => Ok(false),
+        VideoQuery::Incomplete => Err(PixelForgeError::vulkan(CALL, result)),
+    }
+}
+
 /// The picture formats a device offers for `profile_info` with `image_usage`.
 /// Empty when it offers none for that usage.
 pub(crate) fn query_supported_video_formats(
@@ -915,6 +928,26 @@ mod tests {
             classify_video_query(CALL, vk::Result::ERROR_DEVICE_LOST),
             Err(PixelForgeError::DeviceLost)
         ));
+    }
+
+    #[test]
+    fn an_incomplete_capabilities_query_is_an_error() {
+        assert!(profile_is_supported(vk::Result::SUCCESS).unwrap());
+        assert!(
+            !profile_is_supported(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR)
+                .unwrap()
+        );
+        let error = profile_is_supported(vk::Result::INCOMPLETE).expect_err("no capabilities");
+        assert!(
+            matches!(
+                error,
+                PixelForgeError::Vulkan {
+                    call: CALL,
+                    result: vk::Result::INCOMPLETE
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

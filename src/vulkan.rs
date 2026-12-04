@@ -648,23 +648,19 @@ fn check_decode_support(
         )
     };
 
-    use crate::video::{VideoQuery, classify_video_query};
-    match classify_video_query("vkGetPhysicalDeviceVideoCapabilitiesKHR", result)? {
-        VideoQuery::Supported => {
-            debug!(
-                "{:?} decode supported: max {}x{}, {} DPB slots",
-                codec,
-                capabilities.max_coded_extent.width,
-                capabilities.max_coded_extent.height,
-                capabilities.max_dpb_slots
-            );
-            Ok(true)
-        }
-        VideoQuery::NotSupported | VideoQuery::Incomplete => {
-            debug!("{codec:?} decode not supported on this device: {result:?}");
-            Ok(false)
-        }
+    let supported = crate::video::profile_is_supported(result)?;
+    if supported {
+        debug!(
+            "{:?} decode supported: max {}x{}, {} DPB slots",
+            codec,
+            capabilities.max_coded_extent.width,
+            capabilities.max_coded_extent.height,
+            capabilities.max_dpb_slots
+        );
+    } else {
+        debug!("{codec:?} decode not supported on this device: {result:?}");
     }
+    Ok(supported)
 }
 
 /// One lock for each distinct queue the context uses.

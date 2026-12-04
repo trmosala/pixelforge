@@ -13,8 +13,8 @@ use crate::decoder::common::DecoderCommon;
 use crate::encoder::{BitDepth, ChromaFormat};
 use crate::error::{PixelForgeError, Result};
 use crate::video::{
-    VideoFormatSupport, VideoQuery, align_up, classify_video_query, find_exact_format,
-    get_video_format, query_supported_video_formats,
+    VideoFormatSupport, align_up, find_exact_format, get_video_format, profile_is_supported,
+    query_supported_video_formats,
 };
 
 /// What a stream asks of a decode session, as the codec reads it from the
@@ -301,13 +301,12 @@ fn query_decode_caps(
             caps,
         )
     };
-    match classify_video_query("vkGetPhysicalDeviceVideoCapabilitiesKHR", result)? {
-        VideoQuery::Supported => Ok(()),
-        // INCOMPLETE is not a result of this call; a driver returning it gave
-        // no usable capabilities.
-        VideoQuery::NotSupported | VideoQuery::Incomplete => Err(
-            PixelForgeError::NoSuitableDevice(format!("decode profile not supported: {result:?}")),
-        ),
+    if profile_is_supported(result)? {
+        Ok(())
+    } else {
+        Err(PixelForgeError::NoSuitableDevice(format!(
+            "decode profile not supported: {result:?}"
+        )))
     }
 }
 
