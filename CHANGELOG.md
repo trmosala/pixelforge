@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Find a picture format offered without `SAMPLED` when the sampled list holds only other formats.
 - Ask again when the video format list comes back `VK_INCOMPLETE`.
 - A VP9 superframe index with an empty frame, or one that does not account for every byte before it, is `InvalidInput`. The frame or the tail used to be dropped.
+- A VP9 or AV1 `show_existing_frame` on a DPB whose pictures are pinned in place no longer takes a pipeline slot. It took the current one without waiting for it, so the completion of the picture still in flight there could free the slot under a later submission.
 - Return `VK_INCOMPLETE` from a capabilities query as the error it is, when a context is made and when a decode session is planned. It read as a profile the device lacks.
 - Take a decode picture format only from an entry listed as a 2D image with optimal tiling and its components in the format's own order. An entry with Cb and Cr swapped under the same `VkFormat` decoded to wrong colours. A distinct output image is created with the flags of its own entry, not the DPB's.
 

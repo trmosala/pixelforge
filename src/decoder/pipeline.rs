@@ -370,6 +370,21 @@ impl DecodePipeline {
     pub(crate) fn end_picture(&mut self, frames: Vec<DecodedFrame>) {
         let slot_index = self.current_slot;
         let fences = std::mem::take(&mut self.submitted_fences);
+        // A picture shown again from a pinned reference slot submitted nothing
+        // and never waited for the current slot, which may still be in flight
+        // for an earlier picture. Claiming it would give two work items the one
+        // busy flag: the older completion would free the slot under whatever
+        // was submitted on it next. Its frames go out in order and no slot is
+        // taken.
+        if fences == [None; 2] {
+            return self.send(WorkItem {
+                slot_index: None,
+                fences,
+                frames,
+                end_of_stream: false,
+                delivered: None,
+            });
+        }
         // Busy before the hand-off, so the completion thread cannot clear the
         // flag before it is set.
         self.slot_sync.set_busy(slot_index);
@@ -500,5 +515,51 @@ fn run_completion_thread(
         if let Some(delivered) = work.delivered {
             let _ = delivered.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use crate::decoder::common::DecoderCommon;
+    use crate::{Codec, VideoContextBuilder};
+
+    /// `show_existing_frame` on a pinnable DPB ends a picture that submitted
+    /// nothing, without waiting for the current slot. It must leave that slot
+    /// to the picture still in flight on it.
+    #[test]
+    #[ignore = "requires a Vulkan Video device"]
+    fn a_picture_that_submitted_nothing_claims_no_slot() -> Result<()> {
+        let context = VideoContextBuilder::new()
+            .app_name("pixelforge-decode-pipeline")
+            .require_decode(Codec::H264)
+            .enable_validation(std::env::var_os("PIXELFORGE_VALIDATION").is_some())
+            .build()?;
+        let mut common = DecoderCommon::new(context, None)?;
+        let pipeline = &mut common.pipeline;
+        let slot = pipeline.current_index();
+        // An earlier picture is in flight on the current slot.
+        pipeline.slot_sync.set_busy(slot);
+
+        pipeline.end_picture(Vec::new());
+        assert_eq!(pipeline.current_index(), slot, "the slot was taken");
+        // Once an item sent after it is handled, so is the picture's.
+        let (delivered, handled) = mpsc::channel();
+        pipeline.send(WorkItem {
+            slot_index: None,
+            fences: [None; 2],
+            frames: Vec::new(),
+            end_of_stream: false,
+            delivered: Some(delivered),
+        });
+        handled.recv().expect("completion thread stopped");
+        assert!(
+            pipeline.slot_sync.is_busy(slot),
+            "the completion freed a slot another picture holds"
+        );
+
+        // The earlier picture completes, which lets the teardown drain.
+        pipeline.slot_sync.set_free(slot);
+        Ok(())
     }
 }

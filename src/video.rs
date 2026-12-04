@@ -817,6 +817,11 @@ impl SlotSync {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self, index: usize) -> bool {
+        self.busy.lock().unwrap()[index]
+    }
+
     /// Mark a slot busy at submit time. No notify: nobody waits to *enter* busy.
     pub(crate) fn set_busy(&self, index: usize) {
         self.busy.lock().unwrap()[index] = true;
