@@ -72,6 +72,8 @@ pub(crate) mod profile;
 pub(crate) mod record;
 /// Readback and copies, all of which run on the transfer queue.
 pub(crate) mod transfer;
+/// VP9 decoding.
+pub(crate) mod vp9;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -723,3 +725,5 @@ impl Future for NextFrame<'_> {
 }
 
 pub mod prores;
+
+pub use vp9::{Vp9ChunkInfo, vp9_chunk_info};
