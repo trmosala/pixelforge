@@ -1,0 +1,107 @@
+// Reconstruct one 4:2:2 macroblock: eight lanes per block, eight blocks.
+#version 450
+layout(local_size_x = 64) in;
+#define COEFFICIENT_ACCESS readonly
+#include "dnx_common.glsl"
+layout(binding = 4, r32ui) uniform writeonly uimage2D lumaImage;
+layout(binding = 5, r32ui) uniform writeonly uimage2D cbImage;
+layout(binding = 6, r32ui) uniform writeonly uimage2D crImage;
+
+// Scan index to raster frequency.
+const uint zigzag[64] = uint[](
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63);
+
+// The 10-bit integer transform of FFmpeg's simple IDCT, which its dnxhd
+// decoder uses. Sums wrap at 32 bits and the row pass narrows to 16, as there.
+const int W1 = 22725, W2 = 21407, W3 = 19265, W4 = 16384, W5 = 12873, W6 = 8867, W7 = 4520;
+const int ROW_SHIFT = 12, COL_SHIFT = 19;
+
+shared int coefficients[512];
+
+int narrow(int value) { return (value << 16) >> 16; }
+
+void main() {
+    if (!workspaceFits()) return;
+    uint mb = gl_WorkGroupID.y * pc.mbWidth + gl_WorkGroupID.x;
+    uint n = gl_LocalInvocationIndex / 8, lane = gl_LocalInvocationIndex % 8;
+    uint slot = 64 * (8 * mb + n), base = 64 * n;
+    for (uint j = 0; j < 8; ++j) coefficients[base + 8 * lane + j] = 0;
+    barrier();
+
+    uint header = scratch[slot];
+    uint tokens = (header >> 16) & 63u;
+    bool luma = (n & 2u) == 0;
+    uint weights = WEIGHTS + (luma ? 0 : 64);
+    int scale = int(scratch[512 * pc.mbWidth * pc.mbHeight + mb] & 0x7ffu);
+    if (lane == 0) coefficients[base] = narrow(int(header));
+    for (uint t = lane; t < tokens; t += 8) {
+        uint token = scratch[slot + 1 + t];
+        uint i = token & 63u;
+        int weight = int(meta[weights + i]);
+        int step = scale * weight;
+        int level = int(token >> 7) * step + (step >> 1);
+        if (weight != 32) level += 32;
+        level >>= 6;
+        coefficients[base + zigzag[i]] = narrow((token & 64u) != 0 ? -level : level);
+    }
+    barrier();
+
+    {
+        uint r = base + 8 * lane;
+        int c0 = coefficients[r], c1 = coefficients[r + 1], c2 = coefficients[r + 2],
+            c3 = coefficients[r + 3], c4 = coefficients[r + 4], c5 = coefficients[r + 5],
+            c6 = coefficients[r + 6], c7 = coefficients[r + 7];
+        int a0 = W4 * c0 + (1 << (ROW_SHIFT - 1));
+        int a1 = a0 + W6 * c2 - W4 * c4 - W2 * c6;
+        int a2 = a0 - W6 * c2 - W4 * c4 + W2 * c6;
+        int a3 = a0 - W2 * c2 + W4 * c4 - W6 * c6;
+        a0 += W2 * c2 + W4 * c4 + W6 * c6;
+        int b0 = W1 * c1 + W3 * c3 + W5 * c5 + W7 * c7;
+        int b1 = W3 * c1 - W7 * c3 - W1 * c5 - W5 * c7;
+        int b2 = W5 * c1 - W1 * c3 + W7 * c5 + W3 * c7;
+        int b3 = W7 * c1 - W5 * c3 + W3 * c5 - W1 * c7;
+        coefficients[r] = narrow((a0 + b0) >> ROW_SHIFT);
+        coefficients[r + 1] = narrow((a1 + b1) >> ROW_SHIFT);
+        coefficients[r + 2] = narrow((a2 + b2) >> ROW_SHIFT);
+        coefficients[r + 3] = narrow((a3 + b3) >> ROW_SHIFT);
+        coefficients[r + 4] = narrow((a3 - b3) >> ROW_SHIFT);
+        coefficients[r + 5] = narrow((a2 - b2) >> ROW_SHIFT);
+        coefficients[r + 6] = narrow((a1 - b1) >> ROW_SHIFT);
+        coefficients[r + 7] = narrow((a0 - b0) >> ROW_SHIFT);
+    }
+    barrier();
+
+    uint c = base + lane;
+    int c0 = coefficients[c], c1 = coefficients[c + 8], c2 = coefficients[c + 16],
+        c3 = coefficients[c + 24], c4 = coefficients[c + 32], c5 = coefficients[c + 40],
+        c6 = coefficients[c + 48], c7 = coefficients[c + 56];
+    int a0 = W4 * (c0 + (1 << (COL_SHIFT - 1)) / W4);
+    int a1 = a0 + W6 * c2 - W4 * c4 - W2 * c6;
+    int a2 = a0 - W6 * c2 - W4 * c4 + W2 * c6;
+    int a3 = a0 - W2 * c2 + W4 * c4 - W6 * c6;
+    a0 += W2 * c2 + W4 * c4 + W6 * c6;
+    int b0 = W1 * c1 + W3 * c3 + W5 * c5 + W7 * c7;
+    int b1 = W3 * c1 - W7 * c3 - W1 * c5 - W5 * c7;
+    int b2 = W5 * c1 - W1 * c3 + W7 * c5 + W3 * c7;
+    int b3 = W7 * c1 - W5 * c3 + W3 * c5 - W1 * c7;
+    int column[8] = int[](a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0);
+    // Luma blocks sit two across. Each chroma plane holds one column of blocks.
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(luma ? 16 : 8, 16)
+        + ivec2((luma ? 8 * int(n & 1u) : 0) + int(lane), 8 * int(n >> 2));
+    ivec2 extent = luma ? imageSize(lumaImage) : imageSize(cbImage);
+    for (int y = 0; y < 8; ++y) {
+        ivec2 xy = origin + ivec2(0, y);
+        if (any(greaterThanEqual(xy, extent))) continue;
+        uvec4 code = uvec4(uint(clamp(column[y] >> COL_SHIFT, 0, 1023)));
+        if (luma) imageStore(lumaImage, xy, code);
+        else if ((n & 1u) == 0) imageStore(cbImage, xy, code);
+        else imageStore(crImage, xy, code);
+    }
+}

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `vp9_chunk_info`, which reports how many frames a VP9 chunk holds and shows without decoding it.
 - Add `DeviceFeatures::video_decode_vp9`: a caller-created device that decodes VP9 enables `videoDecodeVP9`.
 - Add `DecodedFrame::vp9_color`: the colour space and range of the frame that coded a VP9 picture, also when a `show_existing_frame` shows it.
+- Decode progressive DNxHR HQX at 10-bit 4:2:2 with Vulkan compute: `decoder::dnx::DnxDecoder`, with the frame type and two-frame queue of the ProRes decoder. Every sample equals FFmpeg's C `dnxhd` decoder on an RTX 4080 SUPER (NVIDIA 620.73.04). Other DNx profiles, depths, alpha and interlace return `PixelForgeError::Dnx`.
 
 ### Changed
 
