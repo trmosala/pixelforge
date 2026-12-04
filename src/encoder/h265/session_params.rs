@@ -183,6 +183,7 @@ impl H265 {
         let bit_depth_minus8: u8 = match config.bit_depth {
             BitDepth::Eight => 0,
             BitDepth::Ten => 2,
+            BitDepth::Twelve => 4,
         };
 
         let chroma_format_idc = match config.chroma_format {

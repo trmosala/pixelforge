@@ -115,6 +115,7 @@ impl H265Decoder {
         let bit_depth = match (sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8) {
             (0, 0) => BitDepth::Eight,
             (2, 2) => BitDepth::Ten,
+            (4, 4) => BitDepth::Twelve,
             (luma, chroma) => {
                 return Err(PixelForgeError::Unsupported(format!(
                     "H.265 decode: bit depth {}/{} (luma/chroma)",
@@ -573,6 +574,12 @@ mod tests {
             Sps {
                 bit_depth_luma_minus8: 1,
                 bit_depth_chroma_minus8: 1,
+                ..sps_420_8()
+            },
+            // Luma and chroma depths that differ.
+            Sps {
+                bit_depth_luma_minus8: 4,
+                bit_depth_chroma_minus8: 2,
                 ..sps_420_8()
             },
         ] {

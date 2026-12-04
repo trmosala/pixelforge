@@ -67,6 +67,7 @@ impl H264 {
         let (bit_depth_luma_minus8, bit_depth_chroma_minus8) = match config.bit_depth {
             BitDepth::Eight => (0u8, 0u8),
             BitDepth::Ten => (2u8, 2u8),
+            BitDepth::Twelve => (4u8, 4u8),
         };
 
         let max_active = self.active_reference_count() as u8;

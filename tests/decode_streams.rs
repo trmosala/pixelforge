@@ -6,7 +6,8 @@
 //!
 //! The `rext*` streams are 176x144 testsrc2 clips of 30 frames from libx265
 //! 4.1: `-crf 30 -x265-params keyint=12:min-keyint=12:scenecut=0:bframes=2`
-//! with `-pix_fmt yuv444p`, `yuv444p10le` and `yuv422p10le`.
+//! with `-pix_fmt yuv444p`, `yuv444p10le`, `yuv422p10le`, `yuv420p12le` and
+//! `yuv444p12le`.
 //!
 //! The streams are the fixtures in `tests/data`; how each was made is in the
 //! parser tests that use them. Each is fed as a byte stream that the decoder
@@ -84,6 +85,7 @@ fn check(codec: Codec, name: &str, pix_fmt: &str) -> Result<(), Box<dyn std::err
     let depth = match pix_fmt {
         "nv12" | "nv24" => 8,
         "p010le" | "p410le" => 10,
+        "p012le" | "p412le" => 12,
         other => panic!("{name}: no sample depth known for {other}"),
     };
     assert_same_samples(
@@ -169,6 +171,8 @@ stream_tests! {
     h265_temporal: Codec::H265, "temporal.265", "nv12";
     h265_rext444: Codec::H265, "rext444.265", "nv24";
     h265_rext444_10: Codec::H265, "rext444_10.265", "p410le";
+    h265_rext420_12: Codec::H265, "rext420_12.265", "p012le";
+    h265_rext444_12: Codec::H265, "rext444_12.265", "p412le";
     av1_altref: Codec::AV1, "av1/aom_altref.obu", "nv12";
     av1_tiles: Codec::AV1, "av1/aom_tiles.obu", "nv12";
     av1_tilegroups: Codec::AV1, "av1/aom_tilegroups.obu", "nv12";

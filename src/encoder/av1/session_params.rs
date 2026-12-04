@@ -54,6 +54,7 @@ impl Av1 {
         let bit_depth = match config.bit_depth {
             BitDepth::Eight => 8,
             BitDepth::Ten => 10,
+            BitDepth::Twelve => 12,
         };
 
         let (subsampling_x, subsampling_y) = match config.chroma_format {

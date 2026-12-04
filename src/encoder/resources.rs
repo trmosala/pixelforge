@@ -183,10 +183,7 @@ pub(crate) fn create_command_resources(
 /// separate image/memory/view per DPB slot.
 pub(crate) fn clear_input_image(context: &VideoContext, params: &ClearImageParams) -> Result<()> {
     let device = context.device();
-    let bytes_per_component: u32 = match params.bit_depth {
-        BitDepth::Eight => 1,
-        BitDepth::Ten => 2,
-    };
+    let bytes_per_component = params.bit_depth.bytes_per_sample() as u32;
 
     // Calculate per-plane sizes.
     // For YUV444, align Y plane size to 4 bytes so the UV plane buffer offset

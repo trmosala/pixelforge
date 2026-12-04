@@ -191,10 +191,7 @@ impl YuvUploader {
 
         // Create staging buffer for uploads.
         // Size depends on chroma format, bit depth, and alignment padding between planes.
-        let bytes_per_sample_init = match bit_depth {
-            BitDepth::Eight => 1usize,
-            BitDepth::Ten => 2,
-        };
+        let bytes_per_sample_init = bit_depth.bytes_per_sample();
         let luma_pixels = (width * height) as usize;
         let staging_size = match chroma_format {
             ChromaFormat::Yuv444 => {
@@ -444,10 +441,7 @@ impl YuvUploader {
         // Calculate plane sizes based on bit depth.
         // For 8-bit: 1 byte per sample
         // For 10-bit: 2 bytes per sample (16-bit per sample)
-        let bytes_per_sample = match self.bit_depth {
-            BitDepth::Eight => 1,
-            BitDepth::Ten => 2,
-        };
+        let bytes_per_sample = self.bit_depth.bytes_per_sample();
         // For YUV444, align Y plane size to 4 bytes so the UV plane buffer offset
         // meets VkBufferImageCopy::bufferOffset alignment requirements.
         // YUV420 dimensions are always even (required for 4:2:0), so alignment is
@@ -763,10 +757,7 @@ impl YuvDownloader {
 
     /// Copy `frame` into CPU memory, and return its visible region.
     pub fn download(&mut self, frame: &DecodedFrame) -> Result<DownloadedFrame> {
-        let bytes = match frame.bit_depth {
-            BitDepth::Eight => 1usize,
-            BitDepth::Ten => 2,
-        };
+        let bytes = frame.bit_depth.bytes_per_sample();
         // How many luma samples one chroma sample covers, across and down.
         let (sub_x, sub_y) = match frame.chroma_format {
             ChromaFormat::Yuv420 => (2, 2),

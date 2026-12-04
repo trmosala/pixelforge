@@ -28,7 +28,7 @@ pub(crate) fn h265_profile_idc(chroma_format: ChromaFormat, bit_depth: BitDepth)
         (ChromaFormat::Yuv420, BitDepth::Ten) => {
             Some(ash::vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10)
         }
-        (ChromaFormat::Yuv444, _) => Some(
+        (ChromaFormat::Yuv444, BitDepth::Eight | BitDepth::Ten) => Some(
             ash::vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS,
         ),
         _ => None,
@@ -75,6 +75,11 @@ impl EncodeProfile {
             Codec::H265 => vk::VideoCodecOperationFlagsKHR::ENCODE_H265,
             Codec::AV1 => vk::VideoCodecOperationFlagsKHR::ENCODE_AV1,
         };
+        if config.bit_depth == BitDepth::Twelve {
+            return Err(PixelForgeError::InvalidInput(
+                "12-bit encoding is not supported".to_string(),
+            ));
+        }
         let h265_idc = match config.codec {
             Codec::H265 => {
                 h265_profile_idc(config.chroma_format, config.bit_depth).ok_or_else(|| {
@@ -127,5 +132,27 @@ impl EncodeProfile {
     /// The profile, with its chain.
     pub(crate) fn info(&self) -> &vk::VideoProfileInfoKHR<'_> {
         &self.0.info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_encoder_takes_twelve_bits() {
+        for config in [
+            EncodeConfig::h264(1920, 1080),
+            EncodeConfig::h265(1920, 1080),
+            EncodeConfig::av1(1920, 1080),
+        ] {
+            assert!(EncodeProfile::new(&config, false).is_ok());
+            let config = config.with_bit_depth(BitDepth::Twelve);
+            assert!(matches!(
+                EncodeProfile::new(&config, false),
+                Err(PixelForgeError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(BitDepth::Twelve.bytes_per_sample(), 2);
     }
 }

@@ -110,6 +110,19 @@ pub enum BitDepth {
     Eight,
     /// 10-bit per component (HDR, Main10 profile).
     Ten,
+    /// 12-bit per component. Decode only: no encoder takes it.
+    Twelve,
+}
+
+impl BitDepth {
+    /// Bytes one sample takes in a picture image: above 8 bits a sample sits
+    /// in the high bits of a 16-bit word.
+    pub(crate) fn bytes_per_sample(self) -> usize {
+        match self {
+            BitDepth::Eight => 1,
+            BitDepth::Ten | BitDepth::Twelve => 2,
+        }
+    }
 }
 
 impl From<BitDepth> for vk::VideoComponentBitDepthFlagsKHR {
@@ -117,6 +130,7 @@ impl From<BitDepth> for vk::VideoComponentBitDepthFlagsKHR {
         match depth {
             BitDepth::Eight => vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
             BitDepth::Ten => vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+            BitDepth::Twelve => vk::VideoComponentBitDepthFlagsKHR::TYPE_12,
         }
     }
 }

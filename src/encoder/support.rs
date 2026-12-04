@@ -123,6 +123,10 @@ impl VideoContext {
         mut rgb_caps: Option<&mut vk::VideoEncodeRgbConversionCapabilitiesVALVE<'static>>,
         then: impl FnOnce(&vk::VideoProfileInfoKHR<'_>, ProfileCaps) -> R,
     ) -> Result<R, ProfileQueryError> {
+        // Decode only: no encoder is built for 12 bits, whatever a driver says.
+        if bit_depth == BitDepth::Twelve {
+            return Err(ProfileQueryError::NoProfile);
+        }
         let chroma_subsampling: vk::VideoChromaSubsamplingFlagsKHR = chroma_format.into();
         let component_bit_depth: vk::VideoComponentBitDepthFlagsKHR = bit_depth.into();
         let mut encode_caps = vk::VideoEncodeCapabilitiesKHR::default();

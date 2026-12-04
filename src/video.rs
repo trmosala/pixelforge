@@ -205,6 +205,11 @@ pub(crate) fn plane_view_formats(picture_format: vk::Format) -> Vec<vk::Format> 
             vk::Format::R10X6_UNORM_PACK16,
             vk::Format::R10X6G10X6_UNORM_2PACK16,
         ],
+        vk::Format::G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16
+        | vk::Format::G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16 => vec![
+            vk::Format::R12X4_UNORM_PACK16,
+            vk::Format::R12X4G12X4_UNORM_2PACK16,
+        ],
         _ => Vec::new(),
     }
 }
@@ -321,7 +326,7 @@ pub(crate) fn find_exact_format(
 
 /// Get the Vulkan format for a given chroma format and bit depth.
 ///
-/// Supports YUV420 and YUV444 in 8-bit and 10-bit.
+/// Supports YUV420 and YUV444 in 8-bit, 10-bit and 12-bit.
 /// For YUV444, uses 2-plane (semi-planar) formats from VK_EXT_ycbcr_2plane_444_formats
 /// which are supported by NVIDIA hardware for video encoding.
 pub(crate) fn get_video_format(
@@ -337,6 +342,12 @@ pub(crate) fn get_video_format(
         (ChromaFormat::Yuv444, BitDepth::Eight) => vk::Format::G8_B8R8_2PLANE_444_UNORM,
         (ChromaFormat::Yuv444, BitDepth::Ten) => {
             vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+        }
+        (ChromaFormat::Yuv420, BitDepth::Twelve) => {
+            vk::Format::G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16
+        }
+        (ChromaFormat::Yuv444, BitDepth::Twelve) => {
+            vk::Format::G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16
         }
         // A device can advertise a 4:2:2 profile; no picture format is mapped
         // for it here.
@@ -894,5 +905,24 @@ mod tests {
             get_video_format(ChromaFormat::Yuv444, BitDepth::Ten).unwrap(),
             vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
         );
+        for (chroma, format) in [
+            (
+                ChromaFormat::Yuv420,
+                vk::Format::G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16,
+            ),
+            (
+                ChromaFormat::Yuv444,
+                vk::Format::G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16,
+            ),
+        ] {
+            assert_eq!(get_video_format(chroma, BitDepth::Twelve).unwrap(), format);
+            assert_eq!(
+                plane_view_formats(format),
+                [
+                    vk::Format::R12X4_UNORM_PACK16,
+                    vk::Format::R12X4G12X4_UNORM_2PACK16
+                ]
+            );
+        }
     }
 }

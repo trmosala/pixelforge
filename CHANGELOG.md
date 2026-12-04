@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Decode H.265 Range Extensions 4:4:4 at 8 and 10 bits, where the device has the profile. Checked against ffmpeg on an RTX 4080 SUPER (NVIDIA 620.73.04).
+- Decode H.265 Range Extensions where the device has the profile: 4:4:4 at 8, 10 and 12 bits, and 4:2:0 at 12 bits. Checked against ffmpeg on an RTX 4080 SUPER (NVIDIA 620.73.04).
+- Add `BitDepth::Twelve`, for decoding. Encoders refuse it with `InvalidInput`.
 
 ### Changed
 
