@@ -48,7 +48,8 @@
 //!   rejected. Film grain is applied, which takes a second image for every DPB
 //!   slot. A device whose DPB and output images do not coincide is not
 //!   supported.
-//! - **VP9**: profile 0, 8-bit 4:2:0, in whole container chunks
+//! - **VP9**: profile 0 (8-bit 4:2:0) and profile 2 (10- and 12-bit 4:2:0),
+//!   in whole container chunks
 //!   ([`Framing::FrameAligned`]); VP9 has no byte-stream format. A frame
 //!   whose size differs from its references is rejected. A device whose DPB
 //!   and output images do not coincide is not supported.

@@ -150,30 +150,35 @@ impl Vp9Decoder {
         })
     }
 
-    /// The decode profile for a frame: profile 0, which is 8-bit 4:2:0.
+    /// The decode profile for a frame: profile 0, which is 8-bit 4:2:0, or
+    /// profile 2, which is 4:2:0 at 10 or 12 bits.
     ///
-    /// The other profiles are valid VP9 this decoder does not implement.
+    /// Profiles 1 and 3 are valid VP9 this decoder does not implement.
     fn profile_for(header: &FrameHeader) -> Result<(DecodeProfile, ChromaFormat, BitDepth)> {
         let color = &header.color;
-        if header.profile != 0
-            || color.bit_depth != 8
-            || !(color.subsampling_x && color.subsampling_y)
-        {
+        let bit_depth = match (header.profile, color.bit_depth) {
+            (0, 8) => Some(BitDepth::Eight),
+            (2, 10) => Some(BitDepth::Ten),
+            (2, 12) => Some(BitDepth::Twelve),
+            _ => None,
+        };
+        let Some(bit_depth) = bit_depth.filter(|_| color.subsampling_x && color.subsampling_y)
+        else {
             return Err(PixelForgeError::Unsupported(format!(
                 "VP9 decode: profile {} ({}-bit, chroma subsampling {}x{}) is not implemented; \
-                 profile 0 (8-bit 4:2:0) is",
+                 profile 0 (8-bit 4:2:0) and profile 2 (10- and 12-bit 4:2:0) are",
                 header.profile,
                 color.bit_depth,
                 1 + color.subsampling_x as u8,
                 1 + color.subsampling_y as u8
             )));
-        }
+        };
         let profile = DecodeProfile::vp9(
             header.profile as StdVideoVP9Profile,
             ChromaFormat::Yuv420,
-            BitDepth::Eight,
+            bit_depth,
         );
-        Ok((profile, ChromaFormat::Yuv420, BitDepth::Eight))
+        Ok((profile, ChromaFormat::Yuv420, bit_depth))
     }
 
     /// Create (or recreate) the Vulkan session for a key frame, and check
@@ -565,10 +570,10 @@ mod tests {
     }
 
     #[test]
-    fn other_profiles_are_unsupported_not_invalid() {
+    fn profiles_1_and_3_are_unsupported_not_invalid() {
         for stream in [
             include_bytes!("../../../tests/data/vp9/profile1.ivf").as_slice(),
-            include_bytes!("../../../tests/data/vp9/profile2.ivf").as_slice(),
+            include_bytes!("../../../tests/data/vp9/profile3.ivf").as_slice(),
         ] {
             let (header, _) = &std_pictures(stream)[0];
             assert!(matches!(
@@ -576,7 +581,43 @@ mod tests {
                 Err(PixelForgeError::Unsupported(_))
             ));
         }
-        let (header, _) = &std_pictures(include_bytes!("../../../tests/data/vp9/altref.ivf"))[0];
-        assert!(Vp9Decoder::profile_for(header).is_ok());
+    }
+
+    /// Profile 0 is 8-bit and profile 2 is 10- or 12-bit, each with its own
+    /// decode profile, and the Std colour configuration carries the depth.
+    #[test]
+    fn profiles_0_and_2_decode_at_their_own_depth() {
+        for (stream, profile, depth, number, bits) in [
+            (
+                include_bytes!("../../../tests/data/vp9/altref.ivf").as_slice(),
+                0,
+                BitDepth::Eight,
+                8,
+                vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            ),
+            (
+                include_bytes!("../../../tests/data/vp9/p2_10_multiarf.ivf").as_slice(),
+                2,
+                BitDepth::Ten,
+                10,
+                vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+            ),
+            (
+                include_bytes!("../../../tests/data/vp9/p2_12_multiarf.ivf").as_slice(),
+                2,
+                BitDepth::Twelve,
+                12,
+                vk::VideoComponentBitDepthFlagsKHR::TYPE_12,
+            ),
+        ] {
+            for (header, picture) in &std_pictures(stream) {
+                let (decode, chroma, found) = Vp9Decoder::profile_for(header).unwrap();
+                assert_eq!((chroma, found), (ChromaFormat::Yuv420, depth));
+                let info = decode.info();
+                assert_eq!((info.luma_bit_depth, info.chroma_bit_depth), (bits, bits));
+                assert_eq!(picture.std.profile, profile);
+                assert_eq!(picture.color.BitDepth, number);
+            }
+        }
     }
 }

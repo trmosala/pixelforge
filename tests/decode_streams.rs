@@ -228,6 +228,12 @@ stream_tests! {
     vp9_lossless: Codec::VP9, "vp9/lossless.ivf", "nv12";
     vp9_layers: Codec::VP9, "vp9/layers.ivf", "nv12";
     vp9_intraonly: Codec::VP9, "vp9/intraonly.ivf", "nv12";
+    vp9_profile2: Codec::VP9, "vp9/profile2.ivf", "p010le";
+    vp9_p2_10_multiarf: Codec::VP9, "vp9/p2_10_multiarf.ivf", "p010le";
+    vp9_p2_10_tiles: Codec::VP9, "vp9/p2_10_tiles.ivf", "p010le";
+    vp9_p2_12_multiarf: Codec::VP9, "vp9/p2_12_multiarf.ivf", "p012le";
+    vp9_p2_12_lossless: Codec::VP9, "vp9/p2_12_lossless.ivf", "p012le";
+    vp9_p2_12_intraonly: Codec::VP9, "vp9/p2_12_intraonly.ivf", "p012le";
     av1_altref: Codec::AV1, "av1/aom_altref.obu", "nv12";
     av1_tiles: Codec::AV1, "av1/aom_tiles.obu", "nv12";
     av1_tilegroups: Codec::AV1, "av1/aom_tilegroups.obu", "nv12";
@@ -598,14 +604,14 @@ fn copied_pictures_wait_for_decode_fences() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Profiles 1 and 2 are valid VP9 this decoder does not implement. They are
+/// Profiles 1 and 3 are valid VP9 this decoder does not implement. They are
 /// refused as unsupported, which a caller may answer with another decoder,
 /// before the device is asked for anything.
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn vp9_other_profiles_are_refused_as_unsupported() -> Result<(), Box<dyn std::error::Error>> {
     common::init_logging();
-    for name in ["profile1.ivf", "profile2.ivf"] {
+    for name in ["profile1.ivf", "profile3.ivf"] {
         let context = VideoContextBuilder::new()
             .app_name("pixelforge-decode-vp9-profiles")
             .require_decode(Codec::VP9)
@@ -614,7 +620,7 @@ fn vp9_other_profiles_are_refused_as_unsupported() -> Result<(), Box<dyn std::er
         let mut decoder = Decoder::new(context, DecodeConfig::new(Codec::VP9))?;
         let stream = std::fs::read(Path::new("tests/data/vp9").join(name))?;
         let error = decode_chunks(&mut decoder, &ivf_chunks(&stream), |_| Ok(()))
-            .expect_err("a profile other than 0 was decoded");
+            .expect_err("profile 1 or 3 was decoded");
         assert!(
             matches!(
                 error.downcast_ref::<pixelforge::PixelForgeError>(),
