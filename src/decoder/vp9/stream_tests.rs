@@ -22,6 +22,18 @@
 //! |             | `make_intra_only.py`) shown by `show_existing_frame`        |
 //! | `profile1`  | 4:4:4 8-bit, `color_config()` with subsampling bits         |
 //! | `profile2`  | 4:2:0 10-bit, `ten_or_twelve_bit`                           |
+//! | `profile3`  | 4:4:4 10-bit, the reserved bit after the profile            |
+//!
+//! Profile 2 streams, named `p2_<depth>_`:
+//!
+//! | stream            | what it covers                                        |
+//! |-------------------|-------------------------------------------------------|
+//! | `p2_10_multiarf`  | as `multiarf`, labelled BT.2020 NCL (`color_space` 5) |
+//! | `p2_12_multiarf`  | as `multiarf`, 12-bit                                 |
+//! | `p2_12_lossless`  | as `lossless`, 12-bit                                 |
+//! | `p2_10_tiles`     | as `tiles`                                            |
+//! | `p2_12_intraonly` | as `intraonly`: an intra-only frame of profile 2      |
+//! |                   | carries a colour configuration of its own             |
 //!
 //! No encoder at hand writes a frame size that differs from its references,
 //! a render size, or a nonzero quantizer delta; the tests at the end cover
@@ -42,7 +54,7 @@ macro_rules! fixture {
 }
 
 /// Name, stream, expectations, and the frames ffmpeg's decoder outputs.
-const FIXTURES: [(&str, &[u8], &str, usize); 11] = [
+const FIXTURES: [(&str, &[u8], &str, usize); 17] = [
     fixture!("altref", 30),
     fixture!("multiarf", 30),
     fixture!("realtime", 30),
@@ -54,6 +66,12 @@ const FIXTURES: [(&str, &[u8], &str, usize); 11] = [
     fixture!("intraonly", 16),
     fixture!("profile1", 4),
     fixture!("profile2", 4),
+    fixture!("profile3", 4),
+    fixture!("p2_10_multiarf", 30),
+    fixture!("p2_12_multiarf", 30),
+    fixture!("p2_12_lossless", 8),
+    fixture!("p2_10_tiles", 12),
+    fixture!("p2_12_intraonly", 16),
 ];
 
 /// The chunks of an IVF file: a 32-byte file header, then each chunk behind
@@ -320,6 +338,48 @@ fn the_fixtures_cover_what_the_table_says() {
         count("profile2", &|h| h.profile == 2 && h.color.bit_depth == 10),
         4
     );
+    assert_eq!(
+        count("profile3", &|h| h.profile == 3 && !h.color.subsampling_x),
+        4
+    );
+    // Profile 2 at both depths, 4:2:0 throughout.
+    let depth = |name: &str, depth: u8| {
+        // A show_existing_frame header carries no colour configuration.
+        let headers = headers(name);
+        let coded = headers.iter().filter(|(_, h)| !h.show_existing_frame);
+        coded
+            .inspect(|(_, h)| {
+                assert_eq!(h.profile, 2, "{name}");
+                assert!(h.color.subsampling_x && h.color.subsampling_y, "{name}");
+            })
+            .filter(|(_, h)| h.color.bit_depth == depth)
+            .count()
+    };
+    for (name, bits) in [("p2_10_multiarf", 10), ("p2_12_multiarf", 12)] {
+        assert_eq!(count(name, &|h| h.show_existing_frame), 10, "{name}");
+        assert_eq!(count(name, &|h| !h.show_frame), 10, "{name}");
+        // 20 frames shown as they are decoded and 10 hidden ones.
+        assert_eq!(depth(name, bits), 30, "{name}");
+    }
+    assert_eq!(
+        count("p2_10_multiarf", &|h| !h.show_existing_frame
+            && h.color.color_space == 5),
+        30
+    );
+    assert_eq!(count("p2_12_lossless", &|h| h.base_q_idx == 0), 8);
+    assert_eq!(depth("p2_12_lossless", 12), 8);
+    assert_eq!(
+        count("p2_10_tiles", &|h| h.tile_cols_log2 == 1
+            && h.tile_rows_log2 == 1),
+        12
+    );
+    assert_eq!(depth("p2_10_tiles", 10), 12);
+    assert_eq!(
+        count("p2_12_intraonly", &|h| h.intra_only
+            && h.color.bit_depth == 12),
+        1
+    );
+    assert_eq!(count("p2_12_intraonly", &|h| h.show_existing_frame), 1);
     for filter in [
         InterpolationFilter::EightTap,
         InterpolationFilter::EightTapSmooth,

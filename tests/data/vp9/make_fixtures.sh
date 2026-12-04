@@ -46,6 +46,22 @@ python3 "$here/make_intra_only.py" "$out/plain.ivf" "$out/plain.expected" "$out/
 ffmpeg -hide_banner -i "$out/intraonly.ivf" -c copy -bsf:v trace_headers -f null - 2> "$out/intraonly.trace"
 python3 "$here/extract_trace.py" "$out/intraonly.trace" > "$out/intraonly.expected"
 rm "$out/intraonly.trace" "$out/plain.ivf" "$out/plain.expected"
-# Profiles the decoder refuses: 4:4:4 8-bit (1), and 4:2:0 10-bit (2) until that cell is added.
-enc profile1 4 176x144 yuv444p -cpu-used 5
+# Profile 2, 4:2:0 at 10 bits. `profile2` was made when the decoder refused the profile.
 enc profile2 4 176x144 yuv420p10le -cpu-used 5
+# Profile 2 at 10 and at 12 bits with multi-layer alt-refs: hidden frames in superframes and
+# show_existing_frame. The 10-bit stream is labelled BT.2020 NCL, color_space 5.
+enc p2_10_multiarf 30 176x144 yuv420p10le -pass2 -auto-alt-ref 6 -lag-in-frames 25 -cpu-used 2 \
+  -colorspace bt2020nc
+enc p2_12_multiarf 30 176x144 yuv420p12le -pass2 -auto-alt-ref 6 -lag-in-frames 25 -cpu-used 2
+# Lossless at 12 bits, and two tile columns and rows at 10.
+enc p2_12_lossless 8 176x144 yuv420p12le -lossless 1 -crf 0 -cpu-used 5
+enc p2_10_tiles 12 580x290 yuv420p10le -deadline good -cpu-used 5 -tile-columns 1 -tile-rows 1
+# An intra-only frame of profile 2, which carries a colour configuration of its own.
+enc plain12 16 176x144 yuv420p12le -deadline good -cpu-used 5 -lag-in-frames 0 -g 8
+python3 "$here/make_intra_only.py" "$out/plain12.ivf" "$out/plain12.expected" "$out/p2_12_intraonly.ivf"
+ffmpeg -hide_banner -i "$out/p2_12_intraonly.ivf" -c copy -bsf:v trace_headers -f null - 2> "$out/p2_12_intraonly.trace"
+python3 "$here/extract_trace.py" "$out/p2_12_intraonly.trace" > "$out/p2_12_intraonly.expected"
+rm "$out/p2_12_intraonly.trace" "$out/plain12.ivf" "$out/plain12.expected"
+# Profiles the decoder refuses: 4:4:4 at 8 bits (1) and at 10 bits (3).
+enc profile1 4 176x144 yuv444p -cpu-used 5
+enc profile3 4 176x144 yuv444p10le -cpu-used 5
