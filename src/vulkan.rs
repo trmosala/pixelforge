@@ -420,7 +420,7 @@ fn find_decode_queue_families(
     })?;
 
     // Confirm the device actually decodes the codecs asked for.
-    let available = query_decode_codecs(entry, instance, physical_device);
+    let available = query_decode_codecs(entry, instance, physical_device)?;
     for codec in decode_codecs {
         if !available.contains(codec) {
             return Err(PixelForgeError::NoSuitableDevice(format!(
@@ -440,16 +440,19 @@ fn find_decode_queue_families(
 /// The extensions a physical device offers, for asking which it has.
 ///
 /// Enumerated once, so a caller checking several extensions does not ask the
-/// driver for the list again each time. A device whose list cannot be read is
-/// treated as offering nothing.
+/// driver for the list again each time. A list that cannot be read is an
+/// error: reading it as empty would report an allocation failure as a device
+/// without the extension.
 pub(super) struct DeviceExtensions(Vec<vk::ExtensionProperties>);
 
 impl DeviceExtensions {
-    pub(super) fn of(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> Self {
-        Self(
-            unsafe { instance.enumerate_device_extension_properties(physical_device) }
-                .unwrap_or_default(),
-        )
+    pub(super) fn of(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+    ) -> Result<Self> {
+        unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .map(Self)
+            .map_err(PixelForgeError::vk("vkEnumerateDeviceExtensionProperties"))
     }
 
     pub(super) fn has(&self, name: &CStr) -> bool {
@@ -527,8 +530,9 @@ impl ExternalSupport {
 fn supports_unified_image_layouts(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
+    extensions: &DeviceExtensions,
 ) -> bool {
-    if !DeviceExtensions::of(instance, physical_device).has(ash::khr::unified_image_layouts::NAME) {
+    if !extensions.has(ash::khr::unified_image_layouts::NAME) {
         return false;
     }
     let mut features = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default();
@@ -593,26 +597,25 @@ fn decode_extension_name(codec: Codec) -> &'static std::ffi::CStr {
 const DECODE_CODECS: &[Codec] = &[Codec::H264, Codec::H265, Codec::AV1];
 
 /// The decode codecs `physical_device` supports.
+///
+/// A query that fails for any reason but "not supported" is an error. Reading
+/// it as an unsupported codec would let a caller fall back to another decoder
+/// on an allocation failure or a lost device.
 fn query_decode_codecs(
     entry: &ash::Entry,
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
-) -> Vec<Codec> {
-    let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
-        .unwrap_or_default();
-    let has_extension = |name: &std::ffi::CStr| {
-        extensions
-            .iter()
-            .any(|ext| ext.extension_name_as_c_str() == Ok(name))
-    };
-    DECODE_CODECS
-        .iter()
-        .copied()
-        .filter(|&codec| {
-            has_extension(decode_extension_name(codec))
-                && check_decode_support(entry, instance, physical_device, codec)
-        })
-        .collect()
+) -> Result<Vec<Codec>> {
+    let extensions = DeviceExtensions::of(instance, physical_device)?;
+    let mut codecs = Vec::new();
+    for &codec in DECODE_CODECS {
+        if extensions.has(decode_extension_name(codec))
+            && check_decode_support(entry, instance, physical_device, codec)?
+        {
+            codecs.push(codec);
+        }
+    }
+    Ok(codecs)
 }
 
 /// Whether `physical_device` decodes `codec` in its base profile: 8-bit
@@ -622,7 +625,7 @@ fn check_decode_support(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     codec: Codec,
-) -> bool {
+) -> Result<bool> {
     let video_queue = ash::khr::video_queue::Instance::load(entry, instance);
     let profile = DecodeProfile::base(codec);
 
@@ -645,8 +648,9 @@ fn check_decode_support(
         )
     };
 
-    match result {
-        vk::Result::SUCCESS => {
+    use crate::video::{VideoQuery, classify_video_query};
+    match classify_video_query("vkGetPhysicalDeviceVideoCapabilitiesKHR", result)? {
+        VideoQuery::Supported => {
             debug!(
                 "{:?} decode supported: max {}x{}, {} DPB slots",
                 codec,
@@ -654,18 +658,11 @@ fn check_decode_support(
                 capabilities.max_coded_extent.height,
                 capabilities.max_dpb_slots
             );
-            true
+            Ok(true)
         }
-        vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR => {
-            debug!("{:?} decode not supported on this device", codec);
-            false
-        }
-        _ => {
-            warn!(
-                "Failed to query {:?} decode capabilities: {:?}",
-                codec, result
-            );
-            false
+        VideoQuery::NotSupported | VideoQuery::Incomplete => {
+            debug!("{codec:?} decode not supported on this device: {result:?}");
+            Ok(false)
         }
     }
 }
@@ -1237,7 +1234,7 @@ impl VideoContext {
 
             // Check codec support for decoding.
             let decode_codecs = if decode_queue.is_some() {
-                query_decode_codecs(&entry, &instance, physical_device)
+                query_decode_codecs(&entry, &instance, physical_device)?
             } else {
                 Vec::new()
             };

@@ -106,8 +106,8 @@ impl H265Decoder {
             (2, _) => ChromaFormat::Yuv422,
             (3, false) => ChromaFormat::Yuv444,
             (idc, separate) => {
-                return Err(PixelForgeError::InvalidInput(format!(
-                    "H.265 decode: unsupported chroma_format_idc {idc} \
+                return Err(PixelForgeError::Unsupported(format!(
+                    "H.265 decode: chroma_format_idc {idc} \
                      (separate colour planes: {separate})"
                 )));
             }
@@ -116,23 +116,47 @@ impl H265Decoder {
             (0, 0) => BitDepth::Eight,
             (2, 2) => BitDepth::Ten,
             (luma, chroma) => {
-                return Err(PixelForgeError::InvalidInput(format!(
-                    "H.265 decode: unsupported bit depth {}/{} (luma/chroma)",
+                return Err(PixelForgeError::Unsupported(format!(
+                    "H.265 decode: bit depth {}/{} (luma/chroma)",
                     luma + 8,
                     chroma + 8
                 )));
             }
         };
         if sps.sps_scc_extension_flag || sps.sps_multilayer_extension_flag {
-            return Err(PixelForgeError::InvalidInput(
-                "H.265 decode: screen content and multi-layer extensions are not supported"
-                    .to_string(),
+            return Err(PixelForgeError::Unsupported(
+                "H.265 decode: screen content and multi-layer extensions".to_string(),
             ));
+        }
+        // A picture is handed out as its coded image plus a visible size, and
+        // every consumer reads that size from the image's origin. A window
+        // that starts anywhere else would show the wrong rectangle.
+        if sps.conformance_window_flag
+            && (sps.conf_win_left_offset != 0 || sps.conf_win_top_offset != 0)
+        {
+            return Err(PixelForgeError::Unsupported(format!(
+                "H.265 decode: conformance window with a left or top offset ({}, {})",
+                sps.conf_win_left_offset, sps.conf_win_top_offset
+            )));
         }
         // The Std profile enum uses the coded values.
         let profile_idc = sps.profile_tier_level.general_profile_idc as u32;
         let profile = DecodeProfile::h265(profile_idc, chroma_format, bit_depth);
         Ok((profile, chroma_format, bit_depth))
+    }
+
+    /// The parser records these PPS extensions by flag only. Decoding as if
+    /// they were absent would give wrong pictures.
+    fn check_pps(pps: &Pps) -> Result<()> {
+        if pps.pps_multilayer_extension_flag
+            || pps.pps_3d_extension_flag
+            || pps.pps_scc_extension_flag
+        {
+            return Err(PixelForgeError::Unsupported(
+                "H.265 decode: multi-layer, 3D and screen content PPS extensions".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Create (or recreate) the Vulkan session for the given parameter sets.
@@ -147,6 +171,7 @@ impl H265Decoder {
         }
 
         let (profile, chroma_format, bit_depth) = Self::profile_for(sps)?;
+        Self::check_pps(pps)?;
         // `sps_max_dec_pic_buffering` counts the current picture too.
         let references = sps.max_dec_pic_buffering().saturating_sub(1) as u32;
         let reorder_depth = sps.reorder_depth();
@@ -499,5 +524,87 @@ impl CodecDecoder for H265Decoder {
 
     fn reorder_depth(&self) -> usize {
         self.reorder_depth
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sps_420_8() -> Sps {
+        Sps {
+            chroma_format_idc: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stream_forms_this_decoder_lacks_are_unsupported_not_invalid() {
+        assert!(H265Decoder::profile_for(&sps_420_8()).is_ok());
+        // Right and bottom offsets only shrink the visible size.
+        let cropped = Sps {
+            conformance_window_flag: true,
+            conf_win_right_offset: 2,
+            conf_win_bottom_offset: 2,
+            ..sps_420_8()
+        };
+        assert!(H265Decoder::profile_for(&cropped).is_ok());
+        for sps in [
+            Sps {
+                conf_win_left_offset: 1,
+                ..cropped.clone()
+            },
+            Sps {
+                conf_win_top_offset: 1,
+                ..cropped.clone()
+            },
+            Sps {
+                sps_scc_extension_flag: true,
+                ..sps_420_8()
+            },
+            Sps {
+                sps_multilayer_extension_flag: true,
+                ..sps_420_8()
+            },
+            Sps {
+                chroma_format_idc: 0,
+                ..sps_420_8()
+            },
+            Sps {
+                bit_depth_luma_minus8: 1,
+                bit_depth_chroma_minus8: 1,
+                ..sps_420_8()
+            },
+        ] {
+            let error = H265Decoder::profile_for(&sps)
+                .err()
+                .expect("an unsupported stream form");
+            assert!(matches!(error, PixelForgeError::Unsupported(_)), "{error}");
+        }
+
+        // A range extension is decoded; the other PPS extensions are not.
+        let range = Pps {
+            pps_extension_present_flag: true,
+            pps_range_extension_flag: true,
+            ..Default::default()
+        };
+        assert!(H265Decoder::check_pps(&range).is_ok());
+        for pps in [
+            Pps {
+                pps_multilayer_extension_flag: true,
+                ..range.clone()
+            },
+            Pps {
+                pps_3d_extension_flag: true,
+                ..range.clone()
+            },
+            Pps {
+                pps_scc_extension_flag: true,
+                ..range.clone()
+            },
+        ] {
+            let error = H265Decoder::check_pps(&pps).expect_err("an unsupported PPS extension");
+            assert!(matches!(error, PixelForgeError::Unsupported(_)), "{error}");
+        }
     }
 }

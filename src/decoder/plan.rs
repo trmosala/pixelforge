@@ -12,7 +12,10 @@ use tracing::debug;
 use crate::decoder::common::DecoderCommon;
 use crate::encoder::{BitDepth, ChromaFormat};
 use crate::error::{PixelForgeError, Result};
-use crate::video::{align_up, get_video_format, query_supported_video_formats};
+use crate::video::{
+    VideoFormatSupport, VideoQuery, align_up, classify_video_query, find_exact_format,
+    get_video_format, query_supported_video_formats,
+};
 
 /// What a stream asks of a decode session, as the codec reads it from the
 /// stream's own parameter sets.
@@ -209,46 +212,14 @@ impl DecoderCommon {
             )));
         }
 
-        // Pick a picture format the device actually supports for decode.
-        //
-        // Ask for SAMPLED as well: a coincident DPB image is what the caller
-        // receives, and SAMPLED is what lets them read it in a shader instead
-        // of copying it out first. Fall back to the plain usage if the device
-        // reports no sampleable format, which costs the caller a copy but keeps
-        // decoding working. With a distinct output image nothing asks, since
-        // those pictures reach the caller as pool copies, which are sampleable
-        // whatever the device says about video images.
-        let base_usage = if coincide {
-            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                | vk::ImageUsageFlags::TRANSFER_SRC
-        } else {
-            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-        };
-        let sampled_usage = base_usage | vk::ImageUsageFlags::SAMPLED;
-        let sampled_formats = if coincide {
-            query_supported_video_formats(&self.context, profile_info, sampled_usage)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let (dpb_usage, sampleable, supported) = if sampled_formats.is_empty() {
-            let formats = query_supported_video_formats(&self.context, profile_info, base_usage)?;
-            (base_usage, false, formats)
-        } else {
-            (sampled_usage, true, sampled_formats)
-        };
-        let preferred = get_video_format(needs.chroma_format, needs.bit_depth);
-        let chosen = supported
-            .iter()
-            .find(|f| f.format == preferred)
-            .or_else(|| supported.first())
-            .copied()
-            .ok_or_else(|| {
-                PixelForgeError::NoSuitableDevice(format!(
-                    "{codec} decode: no supported picture format for this profile"
-                ))
-            })?;
+        let preferred = get_video_format(needs.chroma_format, needs.bit_depth)?;
+        let PictureFormat {
+            chosen,
+            dpb_usage,
+            sampleable,
+        } = choose_picture_format(codec, preferred, coincide, |usage| {
+            query_supported_video_formats(&self.context, profile_info, usage)
+        })?;
         let picture_format = chosen.format;
 
         // MUTABLE_FORMAT lets a consumer view the picture's planes separately,
@@ -325,11 +296,162 @@ fn query_decode_caps(
             caps,
         )
     };
-    if result != vk::Result::SUCCESS {
-        return Err(PixelForgeError::NoSuitableDevice(format!(
-            "decode profile not supported: {:?}",
-            result
-        )));
+    match classify_video_query("vkGetPhysicalDeviceVideoCapabilitiesKHR", result)? {
+        VideoQuery::Supported => Ok(()),
+        // INCOMPLETE is not a result of this call; a driver returning it gave
+        // no usable capabilities.
+        VideoQuery::NotSupported | VideoQuery::Incomplete => Err(
+            PixelForgeError::NoSuitableDevice(format!("decode profile not supported: {result:?}")),
+        ),
     }
-    Ok(())
+}
+
+/// The picture format a session uses, and how its images are created.
+#[derive(Debug)]
+struct PictureFormat {
+    chosen: VideoFormatSupport,
+    dpb_usage: vk::ImageUsageFlags,
+    /// `dpb_usage` includes `SAMPLED`.
+    sampleable: bool,
+}
+
+/// Find exactly `preferred` among what the device offers for this profile.
+///
+/// A consumer of decoded pictures is built for one format, so the first
+/// format of a list is never taken in its place. `offered` asks the device
+/// for one usage; its errors are returned as they are.
+///
+/// With coincident DPB and output, SAMPLED is tried first: the DPB image is
+/// what the caller receives, and SAMPLED lets them read it in a shader instead
+/// of copying it out. Sampling is optional, so the same format without it is
+/// the second choice, which costs the caller a copy and keeps decoding
+/// working. With a distinct output image nothing asks for SAMPLED, since
+/// those pictures reach the caller as pool copies; the format has to be
+/// offered for the DPB and for the output image both.
+fn choose_picture_format(
+    codec: &str,
+    preferred: vk::Format,
+    coincide: bool,
+    mut offered: impl FnMut(vk::ImageUsageFlags) -> Result<Vec<VideoFormatSupport>>,
+) -> Result<PictureFormat> {
+    let missing = |usage: vk::ImageUsageFlags| {
+        PixelForgeError::NoSuitableDevice(format!(
+            "{codec} decode: the device does not offer {preferred:?} with usage {usage:?}              for this profile"
+        ))
+    };
+    if !coincide {
+        let dpb_usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+        let output_usage =
+            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
+        let chosen =
+            find_exact_format(&offered(dpb_usage)?, preferred).ok_or_else(|| missing(dpb_usage))?;
+        find_exact_format(&offered(output_usage)?, preferred)
+            .ok_or_else(|| missing(output_usage))?;
+        return Ok(PictureFormat {
+            chosen,
+            dpb_usage,
+            sampleable: false,
+        });
+    }
+    let plain_usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+        | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        | vk::ImageUsageFlags::TRANSFER_SRC;
+    let sampled_usage = plain_usage | vk::ImageUsageFlags::SAMPLED;
+    if let Some(chosen) = find_exact_format(&offered(sampled_usage)?, preferred) {
+        return Ok(PictureFormat {
+            chosen,
+            dpb_usage: sampled_usage,
+            sampleable: true,
+        });
+    }
+    let chosen =
+        find_exact_format(&offered(plain_usage)?, preferred).ok_or_else(|| missing(plain_usage))?;
+    Ok(PictureFormat {
+        chosen,
+        dpb_usage: plain_usage,
+        sampleable: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    const P010: vk::Format = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    const SAMPLED: vk::ImageUsageFlags = vk::ImageUsageFlags::SAMPLED;
+    const DPB: vk::ImageUsageFlags = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+
+    fn offer(formats: &[vk::Format]) -> Vec<VideoFormatSupport> {
+        formats
+            .iter()
+            .map(|&format| VideoFormatSupport {
+                format,
+                create_flags: vk::ImageCreateFlags::empty(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_exact_format_is_chosen_wherever_it_is_in_the_list() {
+        let picked = choose_picture_format("H.265", P010, true, |_| Ok(offer(&[NV12, P010])))
+            .expect("offered second");
+        assert_eq!(picked.chosen.format, P010);
+        assert!(picked.sampleable && picked.dpb_usage.contains(SAMPLED));
+    }
+
+    #[test]
+    fn a_sampled_list_without_the_format_does_not_hide_the_plain_one() {
+        let mut asked = Vec::new();
+        let picked = choose_picture_format("H.265", P010, true, |usage| {
+            asked.push(usage);
+            Ok(offer(if usage.contains(SAMPLED) {
+                &[NV12]
+            } else {
+                &[P010]
+            }))
+        })
+        .expect("offered without sampling");
+        assert_eq!(picked.chosen.format, P010);
+        assert!(!picked.sampleable && !picked.dpb_usage.contains(SAMPLED));
+        assert_eq!(asked.len(), 2);
+    }
+
+    #[test]
+    fn another_format_is_never_taken_instead() {
+        for coincide in [true, false] {
+            let error = choose_picture_format("H.265", P010, coincide, |_| Ok(offer(&[NV12])))
+                .expect_err("only NV12 offered");
+            assert!(
+                matches!(error, PixelForgeError::NoSuitableDevice(_)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_distinct_output_needs_the_format_for_both_images() {
+        let picked = choose_picture_format("H.265", P010, false, |_| Ok(offer(&[P010])))
+            .expect("offered for both");
+        assert_eq!((picked.dpb_usage, picked.sampleable), (DPB, false));
+        let error = choose_picture_format("H.265", P010, false, |usage| {
+            Ok(offer(if usage == DPB { &[P010] } else { &[NV12] }))
+        })
+        .expect_err("output image lacks the format");
+        assert!(matches!(error, PixelForgeError::NoSuitableDevice(_)));
+    }
+
+    #[test]
+    fn a_failed_query_is_returned_and_never_reads_as_unsupported() {
+        for coincide in [true, false] {
+            let error = choose_picture_format("H.265", P010, coincide, |_| {
+                Err(PixelForgeError::vulkan(
+                    "vkGetPhysicalDeviceVideoFormatPropertiesKHR",
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                ))
+            })
+            .expect_err("query failed");
+            assert!(matches!(error, PixelForgeError::Vulkan { .. }), "{error}");
+        }
+    }
 }

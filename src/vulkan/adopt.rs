@@ -77,7 +77,7 @@ impl EncodePlan {
             props[encode.family as usize].timestamp_valid_bits
         };
 
-        let extensions = DeviceExtensions::of(instance, physical_device);
+        let extensions = DeviceExtensions::of(instance, physical_device)?;
         let has = |name: &std::ffi::CStr| extensions.has(name);
 
         // The feature bits behind three of the extensions. A driver may offer an
@@ -259,13 +259,14 @@ impl AdoptPlan {
                 (transfer.family, compute.family)
             }
         };
+        let extensions = DeviceExtensions::of(instance, physical_device)?;
         Ok(Self {
             unified_image_layouts: decode.is_some()
-                && supports_unified_image_layouts(instance, physical_device),
+                && supports_unified_image_layouts(instance, physical_device, &extensions),
             internally_synchronized_queues: supports_internally_synchronized_queues(
                 instance,
                 physical_device,
-                &DeviceExtensions::of(instance, physical_device),
+                &extensions,
             ),
             encode,
             decode,
@@ -450,7 +451,7 @@ impl VideoContextBuilder {
         let transfer_queue = queue(transfer);
         let compute_queue = queue(compute);
         let supported_decode_codecs = if plan.decode.is_some() {
-            query_decode_codecs(&entry, &instance, physical_device)
+            query_decode_codecs(&entry, &instance, physical_device)?
         } else {
             Vec::new()
         };

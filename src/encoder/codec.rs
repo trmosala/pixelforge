@@ -1315,7 +1315,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     };
 
     // Pick input (SRC) and reference (DPB) formats.
-    let preferred_src_format = get_video_format(config.chroma_format, config.bit_depth);
+    let preferred_src_format = get_video_format(config.chroma_format, config.bit_depth)?;
     let supported_src_formats = query_supported_video_formats(
         context,
         profile_info,

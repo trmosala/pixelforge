@@ -370,7 +370,7 @@ impl Encoder {
                     ));
                 }
                 InputPlan {
-                    vk_format: get_video_format(config.chroma_format, config.bit_depth),
+                    vk_format: get_video_format(config.chroma_format, config.bit_depth)?,
                     zero_copy: Access::Encode,
                     fallback: Some(Access::Copy),
                 }

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** Add `PixelForgeError::Unsupported`, for a valid stream that uses something the decoder does not implement. H.265 streams with an unsupported chroma format, bit depth or extension return it instead of `InvalidInput`.
+- A failed capability, format or extension query is returned as the Vulkan error it was. Only the not-supported results read as `NoSuitableDevice`, both when a context is made and when a decode session is planned. An allocation failure used to look like a missing codec.
+- A decode session uses exactly the picture format of its chroma layout and bit depth, or fails with `NoSuitableDevice`. It used to take the first format the device listed.
+
+### Fixed
+
+- Reject H.265 streams whose conformance window has a left or top offset, and those with multi-layer, 3D or screen content PPS extensions. They decoded to the wrong pictures.
+- Find a picture format offered without `SAMPLED` when the sampled list holds only other formats.
+- Ask again when the video format list comes back `VK_INCOMPLETE`.
+
 ## [0.13.0] - 18-11-2026
 
 ### Added

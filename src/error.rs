@@ -20,6 +20,12 @@ pub enum PixelForgeError {
     #[error("No suitable Vulkan physical device found: {0}")]
     NoSuitableDevice(String),
 
+    /// The stream is valid, but uses something this decoder does not
+    /// implement. Another decoder can decode it; nothing is wrong with the
+    /// stream or the device.
+    #[error("Unsupported stream: {0}")]
+    Unsupported(String),
+
     /// The device was lost: a driver reset, a GPU hang, or the GPU going
     /// away. Nothing made from this context works any more. Drop the
     /// encoders, decoders and the context, and make a new context.

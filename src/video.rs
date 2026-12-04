@@ -221,11 +221,47 @@ pub(crate) struct VideoFormatSupport {
     pub create_flags: vk::ImageCreateFlags,
 }
 
+/// What the result of a video profile or video format query means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VideoQuery {
+    /// The query answered.
+    Supported,
+    /// A format enumeration returned fewer entries than exist. Ask again.
+    Incomplete,
+    /// The device does not offer this profile, or this usage of it. Another
+    /// profile or usage can still work.
+    NotSupported,
+}
+
+/// Classify the result of `vkGetPhysicalDeviceVideoCapabilitiesKHR` or
+/// `vkGetPhysicalDeviceVideoFormatPropertiesKHR`.
+///
+/// Only the results that say "not this profile, format or usage" are
+/// [`VideoQuery::NotSupported`]. Everything else that is not success is an
+/// error: an allocation failure or a lost device must not read as a missing
+/// capability, or a caller would quietly fall back to another decoder.
+pub(crate) fn classify_video_query(call: &'static str, result: vk::Result) -> Result<VideoQuery> {
+    match result {
+        vk::Result::SUCCESS => Ok(VideoQuery::Supported),
+        vk::Result::INCOMPLETE => Ok(VideoQuery::Incomplete),
+        vk::Result::ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR
+        | vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR
+        | vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR
+        | vk::Result::ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR
+        | vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR
+        | vk::Result::ERROR_FORMAT_NOT_SUPPORTED => Ok(VideoQuery::NotSupported),
+        other => Err(PixelForgeError::vulkan(call, other)),
+    }
+}
+
+/// The picture formats a device offers for `profile_info` with `image_usage`.
+/// Empty when it offers none for that usage.
 pub(crate) fn query_supported_video_formats(
     context: &VideoContext,
     profile_info: &vk::VideoProfileInfoKHR,
     image_usage: vk::ImageUsageFlags,
 ) -> Result<Vec<VideoFormatSupport>> {
+    const CALL: &str = "vkGetPhysicalDeviceVideoFormatPropertiesKHR";
     let video_queue_fn = ash::khr::video_queue::Instance::load(context.entry(), context.instance());
 
     // Vulkan expects a profile list in the pNext chain.
@@ -237,56 +273,50 @@ pub(crate) fn query_supported_video_formats(
         .push(&mut profile_list);
 
     let physical_device = context.physical_device();
-    let mut count = 0u32;
-    let result = unsafe {
-        (video_queue_fn
-            .fp()
-            .get_physical_device_video_format_properties_khr)(
-            physical_device,
-            &format_info,
-            &mut count,
-            ptr::null_mut(),
-        )
-    };
-
-    if result != vk::Result::SUCCESS {
-        return Err(PixelForgeError::NoSuitableDevice(format!(
-            "Failed to query video format properties for usage {:?}: {:?}",
-            image_usage, result
-        )));
+    let query = video_queue_fn
+        .fp()
+        .get_physical_device_video_format_properties_khr;
+    // The list can grow between the two calls, which the second reports as
+    // VK_INCOMPLETE. Ask again rather than work from a partial list.
+    loop {
+        let mut count = 0u32;
+        let result = unsafe { query(physical_device, &format_info, &mut count, ptr::null_mut()) };
+        if classify_video_query(CALL, result)? == VideoQuery::NotSupported || count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut props = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+        let result = unsafe {
+            query(
+                physical_device,
+                &format_info,
+                &mut count,
+                props.as_mut_ptr(),
+            )
+        };
+        match classify_video_query(CALL, result)? {
+            VideoQuery::Incomplete => continue,
+            VideoQuery::NotSupported => return Ok(Vec::new()),
+            VideoQuery::Supported => {}
+        }
+        props.truncate(count as usize);
+        return Ok(props
+            .into_iter()
+            .map(|p| VideoFormatSupport {
+                format: p.format,
+                create_flags: p.image_create_flags,
+            })
+            .collect());
     }
+}
 
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut props = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
-    let result = unsafe {
-        (video_queue_fn
-            .fp()
-            .get_physical_device_video_format_properties_khr)(
-            physical_device,
-            &format_info,
-            &mut count,
-            props.as_mut_ptr(),
-        )
-    };
-
-    if result != vk::Result::SUCCESS {
-        return Err(PixelForgeError::NoSuitableDevice(format!(
-            "Failed to enumerate video format properties for usage {:?}: {:?}",
-            image_usage, result
-        )));
-    }
-
-    props.truncate(count as usize);
-    Ok(props
-        .into_iter()
-        .map(|p| VideoFormatSupport {
-            format: p.format,
-            create_flags: p.image_create_flags,
-        })
-        .collect())
+/// `preferred` in `formats`, if the device offers exactly that format. The
+/// consumer of a picture is built for one format, so another entry of the
+/// list is never a substitute.
+pub(crate) fn find_exact_format(
+    formats: &[VideoFormatSupport],
+    preferred: vk::Format,
+) -> Option<VideoFormatSupport> {
+    formats.iter().copied().find(|f| f.format == preferred)
 }
 
 /// Get the Vulkan format for a given chroma format and bit depth.
@@ -294,8 +324,11 @@ pub(crate) fn query_supported_video_formats(
 /// Supports YUV420 and YUV444 in 8-bit and 10-bit.
 /// For YUV444, uses 2-plane (semi-planar) formats from VK_EXT_ycbcr_2plane_444_formats
 /// which are supported by NVIDIA hardware for video encoding.
-pub(crate) fn get_video_format(chroma_format: ChromaFormat, bit_depth: BitDepth) -> vk::Format {
-    match (chroma_format, bit_depth) {
+pub(crate) fn get_video_format(
+    chroma_format: ChromaFormat,
+    bit_depth: BitDepth,
+) -> Result<vk::Format> {
+    Ok(match (chroma_format, bit_depth) {
         (ChromaFormat::Yuv420, BitDepth::Eight) => vk::Format::G8_B8R8_2PLANE_420_UNORM,
         (ChromaFormat::Yuv420, BitDepth::Ten) => {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
@@ -305,13 +338,14 @@ pub(crate) fn get_video_format(chroma_format: ChromaFormat, bit_depth: BitDepth)
         (ChromaFormat::Yuv444, BitDepth::Ten) => {
             vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
         }
-        // TODO: Add support for YUV422 formats.
-        _ => unimplemented!(
-            "Unsupported chroma format / bit depth combination: {:?} / {:?}",
-            chroma_format,
-            bit_depth
-        ),
-    }
+        // A device can advertise a 4:2:2 profile; no picture format is mapped
+        // for it here.
+        _ => {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "no picture format for {chroma_format:?} at {bit_depth:?} bits"
+            )));
+        }
+    })
 }
 
 pub(crate) fn find_memory_type(
@@ -800,4 +834,65 @@ pub(crate) fn create_buffer(
     }
 
     Ok((buffer, memory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CALL: &str = "vkGetPhysicalDeviceVideoCapabilitiesKHR";
+
+    #[test]
+    fn only_not_supported_results_read_as_a_missing_capability() {
+        assert_eq!(
+            classify_video_query(CALL, vk::Result::SUCCESS).unwrap(),
+            VideoQuery::Supported
+        );
+        assert_eq!(
+            classify_video_query(CALL, vk::Result::INCOMPLETE).unwrap(),
+            VideoQuery::Incomplete
+        );
+        for result in [
+            vk::Result::ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR,
+            vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR,
+            vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR,
+            vk::Result::ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR,
+            vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR,
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+        ] {
+            assert_eq!(
+                classify_video_query(CALL, result).unwrap(),
+                VideoQuery::NotSupported,
+                "{result:?}"
+            );
+        }
+        for result in [
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            vk::Result::ERROR_UNKNOWN,
+        ] {
+            let error = classify_video_query(CALL, result).expect_err("a failed query");
+            assert!(
+                matches!(error, PixelForgeError::Vulkan { call: CALL, result: r } if r == result),
+                "{error}"
+            );
+        }
+        assert!(matches!(
+            classify_video_query(CALL, vk::Result::ERROR_DEVICE_LOST),
+            Err(PixelForgeError::DeviceLost)
+        ));
+    }
+
+    #[test]
+    fn an_unmapped_layout_is_an_error_and_not_a_panic() {
+        assert!(matches!(
+            get_video_format(ChromaFormat::Yuv422, BitDepth::Ten),
+            Err(PixelForgeError::NoSuitableDevice(_))
+        ));
+        assert_eq!(
+            get_video_format(ChromaFormat::Yuv444, BitDepth::Ten).unwrap(),
+            vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+        );
+    }
 }
