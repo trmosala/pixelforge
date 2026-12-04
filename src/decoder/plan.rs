@@ -80,6 +80,9 @@ pub(crate) struct SessionPlan {
     pub plane_views: bool,
     /// Creation flags for picture images, from what the driver reported.
     pub image_flags: vk::ImageCreateFlags,
+    /// `image_flags` less what the driver did not report for a distinct
+    /// output image's own usage.
+    pub output_image_flags: vk::ImageCreateFlags,
     /// Formats views of a picture image may use. Empty unless `plane_views`.
     pub view_formats: Vec<vk::Format>,
     /// One layered DPB image rather than one image per slot.
@@ -215,6 +218,7 @@ impl DecoderCommon {
         let preferred = get_video_format(needs.chroma_format, needs.bit_depth)?;
         let PictureFormat {
             chosen,
+            output_flags,
             dpb_usage,
             sampleable,
         } = choose_picture_format(codec, preferred, coincide, |usage| {
@@ -264,6 +268,7 @@ impl DecoderCommon {
             sampleable,
             plane_views,
             image_flags,
+            output_image_flags: image_flags & output_flags,
             view_formats,
             use_layered_dpb,
             dpb_usage,
@@ -310,6 +315,9 @@ fn query_decode_caps(
 #[derive(Debug)]
 struct PictureFormat {
     chosen: VideoFormatSupport,
+    /// Creation flags the driver reported for a distinct output image, which
+    /// is listed under another usage than the DPB and can allow other flags.
+    output_flags: vk::ImageCreateFlags,
     dpb_usage: vk::ImageUsageFlags,
     /// `dpb_usage` includes `SAMPLED`.
     sampleable: bool,
@@ -345,10 +353,11 @@ fn choose_picture_format(
             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
         let chosen =
             find_exact_format(&offered(dpb_usage)?, preferred).ok_or_else(|| missing(dpb_usage))?;
-        find_exact_format(&offered(output_usage)?, preferred)
+        let output = find_exact_format(&offered(output_usage)?, preferred)
             .ok_or_else(|| missing(output_usage))?;
         return Ok(PictureFormat {
             chosen,
+            output_flags: output.create_flags,
             dpb_usage,
             sampleable: false,
         });
@@ -360,6 +369,7 @@ fn choose_picture_format(
     if let Some(chosen) = find_exact_format(&offered(sampled_usage)?, preferred) {
         return Ok(PictureFormat {
             chosen,
+            output_flags: chosen.create_flags,
             dpb_usage: sampled_usage,
             sampleable: true,
         });
@@ -368,6 +378,7 @@ fn choose_picture_format(
         find_exact_format(&offered(plain_usage)?, preferred).ok_or_else(|| missing(plain_usage))?;
     Ok(PictureFormat {
         chosen,
+        output_flags: chosen.create_flags,
         dpb_usage: plain_usage,
         sampleable: false,
     })
@@ -382,14 +393,92 @@ mod tests {
     const SAMPLED: vk::ImageUsageFlags = vk::ImageUsageFlags::SAMPLED;
     const DPB: vk::ImageUsageFlags = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
 
+    const MUTABLE: vk::ImageCreateFlags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+
+    fn entry(format: vk::Format) -> VideoFormatSupport {
+        VideoFormatSupport {
+            format,
+            create_flags: vk::ImageCreateFlags::empty(),
+            component_mapping: vk::ComponentMapping::default(),
+            image_type: vk::ImageType::TYPE_2D,
+            image_tiling: vk::ImageTiling::OPTIMAL,
+        }
+    }
+
     fn offer(formats: &[vk::Format]) -> Vec<VideoFormatSupport> {
-        formats
-            .iter()
-            .map(|&format| VideoFormatSupport {
-                format,
-                create_flags: vk::ImageCreateFlags::empty(),
+        formats.iter().copied().map(entry).collect()
+    }
+
+    #[test]
+    fn an_entry_the_copy_path_cannot_read_is_passed_over() {
+        use vk::ComponentSwizzle as Swizzle;
+        // The same VkFormat with Cb and Cr trading places, as a 3D image, and
+        // with linear tiling.
+        let swapped = VideoFormatSupport {
+            component_mapping: vk::ComponentMapping {
+                r: Swizzle::B,
+                b: Swizzle::R,
+                ..Default::default()
+            },
+            ..entry(P010)
+        };
+        let unreadable = [
+            swapped,
+            VideoFormatSupport {
+                image_type: vk::ImageType::TYPE_3D,
+                ..entry(P010)
+            },
+            VideoFormatSupport {
+                image_tiling: vk::ImageTiling::LINEAR,
+                ..entry(P010)
+            },
+        ];
+        // Spelling the format's own order out is the identity.
+        let readable = VideoFormatSupport {
+            create_flags: MUTABLE,
+            component_mapping: vk::ComponentMapping {
+                r: Swizzle::R,
+                g: Swizzle::G,
+                b: Swizzle::B,
+                a: Swizzle::ONE,
+            },
+            ..entry(P010)
+        };
+        for coincide in [true, false] {
+            let mut listed = unreadable.to_vec();
+            let error = choose_picture_format("H.265", P010, coincide, |_| Ok(listed.clone()))
+                .expect_err("no readable entry");
+            assert!(
+                matches!(error, PixelForgeError::NoSuitableDevice(_)),
+                "{error}"
+            );
+            listed.push(readable);
+            let picked = choose_picture_format("H.265", P010, coincide, |_| Ok(listed.clone()))
+                .expect("a readable entry after the others");
+            assert_eq!(picked.chosen.create_flags, MUTABLE);
+        }
+    }
+
+    #[test]
+    fn a_distinct_output_keeps_the_flags_of_its_own_entry() {
+        for (dpb_flags, output_flags) in [
+            (MUTABLE, vk::ImageCreateFlags::empty()),
+            (vk::ImageCreateFlags::empty(), MUTABLE),
+        ] {
+            let picked = choose_picture_format("H.265", P010, false, |usage| {
+                Ok(vec![VideoFormatSupport {
+                    create_flags: if usage == DPB {
+                        dpb_flags
+                    } else {
+                        output_flags
+                    },
+                    ..entry(P010)
+                }])
             })
-            .collect()
+            .expect("offered for both");
+            assert_eq!(picked.chosen.create_flags, dpb_flags);
+            assert_eq!(picked.output_flags, output_flags);
+        }
     }
 
     #[test]

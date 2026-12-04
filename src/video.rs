@@ -224,6 +224,11 @@ pub(crate) struct VideoFormatSupport {
     /// multi-planar picture separately, which is the only way to read one
     /// without a sampler-YCbCr conversion.
     pub create_flags: vk::ImageCreateFlags,
+    /// How the driver orders the format's components for video coding. A
+    /// swapped pair means its Cb and Cr trade places in the picture.
+    pub component_mapping: vk::ComponentMapping,
+    pub image_type: vk::ImageType,
+    pub image_tiling: vk::ImageTiling,
 }
 
 /// What the result of a video profile or video format query means.
@@ -309,19 +314,36 @@ pub(crate) fn query_supported_video_formats(
             .map(|p| VideoFormatSupport {
                 format: p.format,
                 create_flags: p.image_create_flags,
+                component_mapping: p.component_mapping,
+                image_type: p.image_type,
+                image_tiling: p.image_tiling,
             })
             .collect());
     }
 }
 
-/// `preferred` in `formats`, if the device offers exactly that format. The
-/// consumer of a picture is built for one format, so another entry of the
-/// list is never a substitute.
+/// `preferred` in `formats`, if the device offers exactly that format in the
+/// form decode images are created and read in: 2D, optimal tiling, components
+/// in the format's own order. The consumer of a picture is built for one
+/// format, so another entry of the list is never a substitute, and an entry
+/// that swaps Cb and Cr under the same `VkFormat` would decode to wrong colours.
 pub(crate) fn find_exact_format(
     formats: &[VideoFormatSupport],
     preferred: vk::Format,
 ) -> Option<VideoFormatSupport> {
-    formats.iter().copied().find(|f| f.format == preferred)
+    use vk::ComponentSwizzle as Swizzle;
+    // These formats have no alpha, so its mapping cannot reorder anything.
+    let in_order = |m: vk::ComponentMapping| {
+        [(m.r, Swizzle::R), (m.g, Swizzle::G), (m.b, Swizzle::B)]
+            .iter()
+            .all(|&(mapped, own)| mapped == Swizzle::IDENTITY || mapped == own)
+    };
+    formats.iter().copied().find(|f| {
+        f.format == preferred
+            && f.image_type == vk::ImageType::TYPE_2D
+            && f.image_tiling == vk::ImageTiling::OPTIMAL
+            && in_order(f.component_mapping)
+    })
 }
 
 /// Get the Vulkan format for a given chroma format and bit depth.

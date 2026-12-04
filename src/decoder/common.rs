@@ -429,9 +429,16 @@ impl DecoderCommon {
         let output_image = if plan.coincide {
             None
         } else {
+            // Its entry in the driver's list is another than the DPB's.
             let output_params = VideoImageParams {
                 usage: vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
                     | vk::ImageUsageFlags::TRANSFER_SRC,
+                flags: plan.output_image_flags,
+                view_formats: if plan.output_image_flags.is_empty() {
+                    &[]
+                } else {
+                    &plan.view_formats
+                },
                 ..dpb_params
             };
             Some(create_video_image(

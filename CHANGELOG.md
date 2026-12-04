@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reject H.265 streams whose conformance window has a left or top offset, and those with multi-layer, 3D or screen content PPS extensions. They decoded to the wrong pictures.
 - Find a picture format offered without `SAMPLED` when the sampled list holds only other formats.
 - Ask again when the video format list comes back `VK_INCOMPLETE`.
+- Take a decode picture format only from an entry listed as a 2D image with optimal tiling and its components in the format's own order. An entry with Cb and Cr swapped under the same `VkFormat` decoded to wrong colours. A distinct output image is created with the flags of its own entry, not the DPB's.
 
 ## [0.13.0] - 18-11-2026
 
