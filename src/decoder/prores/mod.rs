@@ -27,11 +27,11 @@ pub enum ProResError {
     Entropy { slice: u32, plane: u32 },
 }
 
-mod commands;
+pub(super) mod commands;
 mod pipeline;
 mod profile;
-mod readback;
-mod resources;
+pub(super) mod readback;
+pub(super) mod resources;
 mod slot;
 use crate::{
     TimelinePoint, VideoContext,
@@ -56,8 +56,8 @@ pub use resources::ProResPlane;
 /// Vulkan handles must synchronize their queue use, restore GENERAL before
 /// readback, and hold the frame until all GPU reads complete.
 pub struct ProResFrame {
-    planes: Arc<[ProResPlane]>,
-    ready: TimelinePoint,
+    pub(in crate::decoder) planes: Arc<[ProResPlane]>,
+    pub(in crate::decoder) ready: TimelinePoint,
 }
 
 impl ProResFrame {

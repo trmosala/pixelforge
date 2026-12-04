@@ -6,7 +6,12 @@ description = "Command-line tools to develop and check pixelforge. Not published
 license = "BSD-2-Clause"
 publish = false
 
+[features]
+# Links libavcodec and libavutil for the CPU side of `decode_dnx --bench cpu`.
+ffmpeg = []
+
 [dependencies]
+ash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"] }
 pixelforge = { path = ".." }
 pollster = "1.0"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }

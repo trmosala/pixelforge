@@ -1,6 +1,6 @@
 # PixelForge Shaders
 
-Precompiled Vulkan compute shaders for color conversion and ProRes decoding.
+Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding.
 
 ## Shaders
 
@@ -12,6 +12,27 @@ bounded entropy stream. The group reconstructs its blocks in shared memory
 and writes native integer samples directly to a frame-owned image. The
 bitstream syntax, codebooks, scan, IDCT and alpha coding follow SMPTE RDD
 36:2022 sections 5–7.
+
+**dnx.comp**, **dnx_idct.comp** — DNxHR HQX at 10-bit 4:2:2 (SMPTE ST 2019-1,
+compression ID 1271). `dnx.comp` runs one invocation per macroblock row: the
+frame header gives each row its own offset and DC prediction restarts there,
+so rows decode in parallel, while the codes inside a row are sequential. It
+writes each block's DC and its level tokens to a workspace. `dnx_idct.comp`
+runs one workgroup per macroblock, dequantizes, and applies the 10-bit integer
+transform of FFmpeg's simple IDCT, so every sample equals FFmpeg's C decoder.
+The code tables come from the host in the metadata buffer.
+
+```bash
+ffmpeg -i clip.mov -map 0:v:0 -c:v copy -f data frames.dnx
+cargo run --release -p pixelforge-tools --bin decode_dnx -- frames.dnx planes.yuv
+ffmpeg -cpuflags 0 -c:v dnxhd -i clip.mov -map 0:v:0 -c:v rawvideo -fps_mode passthrough -f rawvideo reference.yuv
+cmp planes.yuv reference.yuv
+cargo test --test dnx -- --ignored --nocapture
+```
+
+`-cpuflags 0` selects FFmpeg's C transform. Its x86 SIMD row pass saturates
+where C narrows to 16 bits, so the two differ in the few samples of a block
+that overflows, which only heavy synthetic noise produced here.
 
 ## Decoding a ProRes fixture
 

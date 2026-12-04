@@ -9,6 +9,7 @@
 //!
 //! Frame-aligned Apple ProRes uses [`prores::ProResDecoder`] on the context's
 //! compute queue and delivers independent integer images for each component.
+//! Avid DNxHR HQX at 10-bit 4:2:2 uses [`dnx::DnxDecoder`] the same way.
 //!
 //! # Design
 //!
@@ -739,6 +740,7 @@ impl Future for NextFrame<'_> {
     }
 }
 
+pub mod dnx;
 pub mod prores;
 
 pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};

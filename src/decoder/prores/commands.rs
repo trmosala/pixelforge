@@ -6,7 +6,7 @@ use crate::{
 };
 use ash::vk;
 
-pub(super) struct Commands {
+pub(in crate::decoder) struct Commands {
     pub ctx: VideoContext,
     queue: vk::Queue,
     pool: vk::CommandPool,

@@ -7,7 +7,7 @@ use crate::{
 };
 use ash::vk;
 
-pub(super) struct Buffer {
+pub(in crate::decoder) struct Buffer {
     context: VideoContext,
     pub handle: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -127,7 +127,7 @@ impl Drop for Buffer {
 }
 
 /// One coherently mapped transfer source, used only while the slot is idle.
-pub(super) struct Upload {
+pub(in crate::decoder) struct Upload {
     buffer: Buffer,
     mapped: std::ptr::NonNull<u8>,
 }
@@ -232,7 +232,7 @@ pub struct ProResPlane {
 }
 
 impl ProResPlane {
-    pub(super) fn on_device(&self, ctx: &VideoContext) -> bool {
+    pub(in crate::decoder) fn on_device(&self, ctx: &VideoContext) -> bool {
         std::ptr::eq(self.context.device(), ctx.device())
     }
     pub fn image(&self) -> vk::Image {
@@ -248,14 +248,14 @@ impl ProResPlane {
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
     }
-    pub(super) fn range() -> vk::ImageSubresourceRange {
+    pub(in crate::decoder) fn range() -> vk::ImageSubresourceRange {
         vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .level_count(1)
             .layer_count(1)
     }
 
-    pub(super) fn new(
+    pub(in crate::decoder) fn new(
         ctx: &VideoContext,
         width: u32,
         height: u32,
@@ -304,7 +304,7 @@ impl ProResPlane {
         Ok(plane)
     }
 
-    pub(super) fn transition(
+    pub(in crate::decoder) fn transition(
         &self,
         old: vk::ImageLayout,
         new: vk::ImageLayout,

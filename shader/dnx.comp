@@ -1,0 +1,111 @@
+// One invocation owns the bounded entropy cursor of one macroblock row.
+#version 450
+layout(local_size_x = 1) in;
+layout(binding = 0, std430) readonly buffer Packet { uint words[]; };
+layout(binding = 2, std430) buffer Status { uint error; };
+#define COEFFICIENT_ACCESS writeonly
+#include "dnx_common.glsl"
+
+// Bit positions count from the start of the packet. A load may reach past the
+// row, into the next row or into zeros past the packet. Only bits below the
+// row limit may be consumed, which the caller checks after every block. A
+// block ends within 63 tokens whatever it reads.
+uint pos, limit, wordCount;
+uint wordAt(uint index) {
+    if (index >= wordCount) return 0;
+    uint w = words[index];
+    return (w << 24) | ((w & 0xff00u) << 8) | ((w >> 8) & 0xff00u) | (w >> 24);
+}
+// The code tables, copied once from the metadata buffer. Every symbol waits on
+// a table read, and reads of workgroup memory return sooner.
+shared uint lut[WEIGHTS];
+uint cachedIndex = 0xffffffffu;
+uvec2 cachedWords;
+uint peek() {
+    uint i = pos >> 5, shift = pos & 31u;
+    if (i != cachedIndex) {
+        cachedWords = uvec2(wordAt(i), wordAt(i + 1));
+        cachedIndex = i;
+    }
+    return shift == 0 ? cachedWords.x : (cachedWords.x << shift) | (cachedWords.y >> (32 - shift));
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.mbHeight) return;
+    wordCount = uint(words.length());
+    if (!workspaceFits()) { atomicMin(error, row); return; }
+    uint first = meta[ROWS + 2 * row], end = meta[ROWS + 2 * row + 1];
+    if (first >= end || end > 4 * wordCount) { atomicMin(error, row); return; }
+    for (uint k = 0; k < WEIGHTS; ++k) lut[k] = meta[k];
+    pos = 8 * first;
+    limit = 8 * end;
+    uint scales = 512 * pc.mbWidth * pc.mbHeight;
+    // ST 2019-1: DC prediction restarts in every row at half range.
+    ivec3 dc = ivec3(1 << 12);
+    bool valid = true;
+    uint mb = row * pc.mbWidth;
+    for (uint x = 0; x < pc.mbWidth && valid; ++x, ++mb) {
+        // An 11-bit quantizer scale, then the colour transform flag, which
+        // 4:2:2 does not use.
+        scratch[scales + mb] = peek() >> 21;
+        pos += 12;
+        for (uint n = 0; n < 8; ++n) {
+            // Blocks run Y Y Cb Cr for the upper half, then again for the lower.
+            uint slot = 64 * (8 * mb + n);
+            uint component = (n & 2u) == 0 ? 0 : 1 + (n & 1u);
+            uint bits = peek();
+            uint entry = lut[DC_TABLE + (bits >> 25)];
+            uint length = entry & 15u, size = entry >> 4;
+            if (size != 0) {
+                uint field = (bits << length) >> (32 - size);
+                // A leading one codes a positive difference.
+                dc[component] += (field >> (size - 1)) != 0
+                    ? int(field) : int(field) - (1 << size) + 1;
+            }
+            pos += length + size;
+            uint i = 0, tokens = 0;
+            while (true) {
+                bits = peek();
+                // Codes over ten bits all start with 1111 11 and index the
+                // long table by their first sixteen bits.
+                entry = lut[bits >= 0xfc000000u ? AC_LONG + (bits >> 16) - 0xfc00u : bits >> 22];
+                if ((entry & 0x80u) != 0) { pos += entry & 31u; break; }
+                uint level = (entry >> 8) & 0xffu, sign;
+                if ((entry & 0x400000u) != 0) {
+                    // The table resolved the whole token: its length, the
+                    // length of the code before the sign, and the run.
+                    sign = (bits << (entry >> 23)) >> 31;
+                    length = entry & 31u;
+                    i += (entry >> 16) & 63u;
+                } else {
+                    length = entry & 31u;
+                    sign = (bits << length) >> 31;
+                    ++length;
+                    if ((entry & 0x20u) != 0) {
+                        level += ((bits << length) >> 26) << 7;
+                        length += 6;
+                    }
+                    if ((entry & 0x40u) != 0) {
+                        // The window still holds the whole run code unless a
+                        // 16-bit code with an index extension came before it.
+                        uint window;
+                        if (length <= 22) window = bits << length;
+                        else { pos += length; length = 0; window = peek(); }
+                        uint run = lut[RUN_TABLE + (window >> 22)];
+                        length += run & 15u;
+                        i += run >> 4;
+                    }
+                }
+                pos += length;
+                if (++i > 63) { valid = false; break; }
+                scratch[slot + 1 + tokens] = i | (sign << 6) | (level << 7);
+                ++tokens;
+            }
+            if (pos > limit) valid = false;
+            if (!valid) break;
+            scratch[slot] = (uint(dc[component]) & 0xffffu) | (tokens << 16);
+        }
+    }
+    if (!valid) atomicMin(error, row);
+}

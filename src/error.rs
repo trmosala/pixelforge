@@ -9,6 +9,10 @@ pub enum PixelForgeError {
     #[error(transparent)]
     ProRes(#[from] crate::decoder::prores::ProResError),
 
+    /// Invalid or unsupported Avid DNx (VC-3) bitstream.
+    #[error(transparent)]
+    Dnx(#[from] crate::decoder::dnx::DnxError),
+
     /// Vulkan instance creation failed.
     #[error("Failed to create Vulkan instance: {0}")]
     InstanceCreation(String),

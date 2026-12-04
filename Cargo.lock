@@ -282,6 +282,7 @@ name = "pixelforge-tools"
 version = "0.0.0"
 dependencies = [
  "pixelforge",
+ "pixelforge-ash",
  "pollster",
  "tracing-subscriber",
 ]
