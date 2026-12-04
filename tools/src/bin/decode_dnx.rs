@@ -12,7 +12,8 @@
 //! threads and uploads R16_UINT planes from one mapped staging buffer. A frame
 //! time is the interval between two such ends. Its decode share is that
 //! interval less the copy or upload. `cpu` needs the `ffmpeg` feature and
-//! `RUSTFLAGS=-L<ffmpeg>/lib`.
+//! `RUSTFLAGS=-L<ffmpeg>/lib`. `tools/bench-dnx.sh` interleaves the two sides
+//! and `tools/bench-dnx-summary.py` tabulates its output.
 
 use ash::vk;
 use pixelforge::{
