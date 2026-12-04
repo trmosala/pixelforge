@@ -6,3 +6,5 @@ testdata/test_frames_*x*_*.yuv
 
 # Stray raw decode outputs from manual testing
 *.yuv
+
+__pycache__/
