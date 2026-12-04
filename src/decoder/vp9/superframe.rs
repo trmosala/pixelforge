@@ -14,7 +14,9 @@ fn invalid(what: &str) -> PixelForgeError {
 
 /// The frames of one chunk, in decode order.
 ///
-/// A frame of size zero in the index is left out: it holds nothing to decode.
+/// An index must give every frame a size above zero, and the sizes must add
+/// up to everything before the index: a frame or a tail that would be dropped
+/// unseen is an error, as it is in ffmpeg.
 pub(crate) fn frames(chunk: &[u8]) -> Result<Vec<&[u8]>> {
     let Some(&marker) = chunk.last() else {
         return Err(invalid("empty chunk"));
@@ -36,19 +38,22 @@ pub(crate) fn frames(chunk: &[u8]) -> Result<Vec<&[u8]>> {
             .iter()
             .rev()
             .fold(0usize, |acc, &byte| (acc << 8) | usize::from(byte));
+        if size == 0 {
+            return Err(invalid("superframe index names an empty frame"));
+        }
         if size > data.len() {
             return Err(invalid(
                 "superframe index names more bytes than the chunk holds",
             ));
         }
         let (frame, rest) = data.split_at(size);
-        if !frame.is_empty() {
-            frames.push(frame);
-        }
+        frames.push(frame);
         data = rest;
     }
-    if frames.is_empty() {
-        return Err(invalid("superframe holds no frame"));
+    if !data.is_empty() {
+        return Err(invalid(
+            "superframe index leaves bytes of the chunk unaccounted for",
+        ));
     }
     Ok(frames)
 }
@@ -98,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_index_is_an_error_and_an_empty_frame_is_left_out() {
+    fn a_broken_index_is_an_error() {
         let mut chunk = superframe(&[&[0x84; 10], &[0x86; 5]], 1);
         let first_size = chunk.len() - 3;
         chunk[first_size] = 200;
@@ -106,9 +111,35 @@ mod tests {
             frames(&chunk),
             Err(PixelForgeError::InvalidInput(_))
         ));
-        let chunk = superframe(&[&[], &[0x86; 5]], 1);
-        assert_eq!(frames(&chunk).unwrap(), [&[0x86; 5][..]]);
-        assert!(frames(&superframe(&[&[], &[]], 1)).is_err());
         assert!(frames(&[]).is_err());
+    }
+
+    fn error(chunk: &[u8]) -> String {
+        match frames(chunk) {
+            Err(PixelForgeError::InvalidInput(what)) => what,
+            other => panic!("expected invalid input, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_frame_in_the_index_is_an_error() {
+        for chunk in [
+            superframe(&[&[], &[0x86; 5]], 1),
+            superframe(&[&[0x84; 10], &[]], 2),
+            superframe(&[&[], &[]], 1),
+        ] {
+            assert!(error(&chunk).contains("empty frame"), "{chunk:02x?}");
+        }
+    }
+
+    #[test]
+    fn bytes_the_index_does_not_account_for_are_an_error() {
+        // The index names 10 and 4 bytes of the 15 before it.
+        let mut chunk = superframe(&[&[0x84; 10], &[0x86; 5]], 1);
+        let second_size = chunk.len() - 2;
+        chunk[second_size] = 4;
+        assert!(error(&chunk).contains("unaccounted"));
+        chunk[second_size] = 5;
+        assert_eq!(frames(&chunk).unwrap().len(), 2);
     }
 }
