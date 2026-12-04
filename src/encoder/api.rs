@@ -603,5 +603,10 @@ fn create_codec_encoder(
         Codec::H264 => Box::new(super::h264::H264::create(context, config, rgb_input)?),
         Codec::H265 => Box::new(super::h265::H265::create(context, config, rgb_input)?),
         Codec::AV1 => Box::new(super::av1::Av1::create(context, config, rgb_input)?),
+        Codec::VP9 => {
+            return Err(PixelForgeError::InvalidInput(
+                "VP9 encoding is not supported".to_string(),
+            ));
+        }
     })
 }

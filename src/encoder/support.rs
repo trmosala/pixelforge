@@ -192,6 +192,7 @@ impl VideoContext {
                 vk::VideoEncodeAV1CapabilitiesKHR::default(),
                 av1_support
             ),
+            Codec::VP9 => Err(ProfileQueryError::NoProfile),
         }
     }
 }

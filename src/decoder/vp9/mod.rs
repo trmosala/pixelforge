@@ -15,18 +15,16 @@
 //! VP9 has no byte-stream format of its own. A container delivers chunks,
 //! each one frame or a superframe, and [`superframe::frames`] splits those.
 
-// The decode session that drives the parser comes in the next commit.
-#[allow(dead_code)]
 pub(crate) mod header;
 pub(crate) mod superframe;
 
-// SESSION mod session;
+mod session;
 
 /// Parser tests against libvpx streams (host-side, no GPU).
 #[cfg(test)]
 mod stream_tests;
 
-// SESSION pub(crate) use session::Vp9Decoder;
+pub(crate) use session::Vp9Decoder;
 
 /// What a chunk of VP9 holds, read from the superframe index and the first
 /// bits of each frame without decoding anything.

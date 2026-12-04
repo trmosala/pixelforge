@@ -4,7 +4,7 @@
 //!   cargo run -p pixelforge-tools --bin decode -- input.264 [output.yuv]
 //!
 //! The codec comes from the extension: `.264`/`.h264`, `.265`/`.h265`/`.hevc`,
-//! `.obu`/`.av1`, or `.ivf` (AV1 in IVF). The output is NV12, or P010 for a
+//! `.obu`/`.av1`, or `.ivf` (AV1 or VP9 in IVF). The output is NV12, or P010 for a
 //! 10-bit stream, so it compares byte for byte with
 //! `ffmpeg -i input.264 -pix_fmt nv12 ref.yuv` (`-pix_fmt p010le` for 10
 //! bits, and `-c:v libdav1d -noautoscale` for AV1).
@@ -110,7 +110,10 @@ fn open(path: &str) -> Result<Input, Box<dyn std::error::Error>> {
     let codec = match extension.as_str() {
         "264" | "h264" => Codec::H264,
         "265" | "h265" | "hevc" => Codec::H265,
-        "obu" | "av1" | "ivf" => Codec::AV1,
+        "obu" | "av1" => Codec::AV1,
+        // IVF names its codec in the file header.
+        "ivf" if data.get(8..12) == Some(b"VP90") => Codec::VP9,
+        "ivf" => Codec::AV1,
         other => return Err(format!("unknown stream extension {other:?}").into()),
     };
     if extension == "ivf" {

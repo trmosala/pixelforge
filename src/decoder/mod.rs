@@ -48,6 +48,10 @@
 //!   rejected. Film grain is applied, which takes a second image for every DPB
 //!   slot. A device whose DPB and output images do not coincide is not
 //!   supported.
+//! - **VP9**: profile 0, 8-bit 4:2:0, in whole container chunks
+//!   ([`Framing::FrameAligned`]); VP9 has no byte-stream format. A frame
+//!   whose size differs from its references is rejected. A device whose DPB
+//!   and output images do not coincide is not supported.
 
 /// Annex B start-code framing, shared by H.264 and H.265.
 pub(crate) mod annexb;
@@ -502,6 +506,10 @@ impl Decoder {
             )),
             Codec::AV1 => Box::new(driver::StreamDecoder::new(
                 av1::Av1Decoder::create(context, &config)?,
+                &config,
+            )),
+            Codec::VP9 => Box::new(driver::StreamDecoder::new(
+                vp9::Vp9Decoder::create(context, &config)?,
                 &config,
             )),
         };

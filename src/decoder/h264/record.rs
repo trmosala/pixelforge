@@ -1,6 +1,7 @@
 //! The H.264 structures of a decode command.
 
 use ash::vk;
+use ash::vk::TaggedStructure;
 use ash::vk::native::{StdVideoDecodeH264PictureInfo, StdVideoDecodeH264ReferenceInfo};
 
 use crate::decoder::record::RecordCodec;
@@ -16,6 +17,13 @@ impl RecordCodec for H264Record {
 
     fn dpb_slot(std: &'static StdVideoDecodeH264ReferenceInfo) -> Self::DpbSlot {
         vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(std)
+    }
+
+    fn chain_dpb_slot(
+        slot: vk::VideoReferenceSlotInfoKHR<'static>,
+        dpb: &'static mut Self::DpbSlot,
+    ) -> vk::VideoReferenceSlotInfoKHR<'static> {
+        slot.push(dpb)
     }
 
     fn picture_info(

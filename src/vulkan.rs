@@ -294,6 +294,9 @@ pub struct DeviceFeatures {
     /// `videoEncodeRgbConversion`, from
     /// `VkPhysicalDeviceVideoEncodeRgbConversionFeaturesVALVE`.
     pub video_encode_rgb_conversion: bool,
+    /// `videoDecodeVP9`, from `VkPhysicalDeviceVideoDecodeVP9FeaturesKHR`.
+    /// Needed to decode VP9, with `VK_KHR_video_decode_vp9`.
+    pub video_decode_vp9: bool,
 }
 
 /// The queue families pixelforge selects for decoding on a given device.
@@ -590,11 +593,25 @@ fn decode_extension_name(codec: Codec) -> &'static std::ffi::CStr {
         Codec::H264 => ash::khr::video_decode_h264::NAME,
         Codec::H265 => ash::khr::video_decode_h265::NAME,
         Codec::AV1 => ash::khr::video_decode_av1::NAME,
+        Codec::VP9 => ash::khr::video_decode_vp9::NAME,
     }
 }
 
 /// The codecs pixelforge can decode, on a device that supports them.
-const DECODE_CODECS: &[Codec] = &[Codec::H264, Codec::H265, Codec::AV1];
+const DECODE_CODECS: &[Codec] = &[Codec::H264, Codec::H265, Codec::AV1, Codec::VP9];
+
+/// Whether `physical_device` has the `videoDecodeVP9` feature, without which
+/// its VP9 decode profiles cannot be used. The caller checks for the
+/// extension first.
+fn supports_vp9_decode_feature(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    let mut features = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default();
+    let mut query = vk::PhysicalDeviceFeatures2::default().push(&mut features);
+    unsafe { instance.get_physical_device_features2(physical_device, &mut query) };
+    features.video_decode_vp9 != 0
+}
 
 /// The decode codecs `physical_device` supports.
 ///
@@ -610,6 +627,7 @@ fn query_decode_codecs(
     let mut codecs = Vec::new();
     for &codec in DECODE_CODECS {
         if extensions.has(decode_extension_name(codec))
+            && (codec != Codec::VP9 || supports_vp9_decode_feature(instance, physical_device))
             && check_decode_support(entry, instance, physical_device, codec)?
         {
             codecs.push(codec);
@@ -619,7 +637,7 @@ fn query_decode_codecs(
 }
 
 /// Whether `physical_device` decodes `codec` in its base profile: 8-bit
-/// 4:2:0, H.264 High, H.265 Main or AV1 Main.
+/// 4:2:0, H.264 High, H.265 Main, AV1 Main or VP9 profile 0.
 fn check_decode_support(
     entry: &ash::Entry,
     instance: &ash::Instance,
@@ -632,12 +650,14 @@ fn check_decode_support(
     let mut h264_capabilities = vk::VideoDecodeH264CapabilitiesKHR::default();
     let mut h265_capabilities = vk::VideoDecodeH265CapabilitiesKHR::default();
     let mut av1_capabilities = vk::VideoDecodeAV1CapabilitiesKHR::default();
+    let mut vp9_capabilities = vk::VideoDecodeVP9CapabilitiesKHR::default();
     let mut decode_capabilities = vk::VideoDecodeCapabilitiesKHR::default();
     let capabilities = vk::VideoCapabilitiesKHR::default().push(&mut decode_capabilities);
     let mut capabilities = match codec {
         Codec::H264 => capabilities.push(&mut h264_capabilities),
         Codec::H265 => capabilities.push(&mut h265_capabilities),
         Codec::AV1 => capabilities.push(&mut av1_capabilities),
+        Codec::VP9 => capabilities.push(&mut vp9_capabilities),
     };
 
     let result = unsafe {
@@ -1374,8 +1394,8 @@ impl VideoContext {
         if video_decode_queue_family.is_some() && !supported_decode_codecs.is_empty() {
             push_ext(ash::khr::video_decode_queue::NAME.as_ptr());
 
-            if supported_decode_codecs.contains(&Codec::H264) {
-                push_ext(ash::khr::video_decode_h264::NAME.as_ptr());
+            for codec in &supported_decode_codecs {
+                push_ext(decode_extension_name(*codec).as_ptr());
             }
         }
 
@@ -1517,6 +1537,12 @@ impl VideoContext {
 
         if supported_encode_codecs.contains(&Codec::AV1) {
             device_create_info = device_create_info.push(&mut av1_encode_features);
+        }
+        // A VP9 decode profile is usable only with the feature enabled.
+        let mut vp9_decode_features =
+            vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
+        if supported_decode_codecs.contains(&Codec::VP9) {
+            device_create_info = device_create_info.push(&mut vp9_decode_features);
         }
 
         if has_ycbcr_conversion {

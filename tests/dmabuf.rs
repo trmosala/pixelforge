@@ -38,6 +38,7 @@ fn config(codec: Codec, width: u32, height: u32) -> EncodeConfig {
         Codec::H264 => EncodeConfig::h264(width, height),
         Codec::H265 => EncodeConfig::h265(width, height),
         Codec::AV1 => EncodeConfig::av1(width, height),
+        Codec::VP9 => unreachable!("VP9 has no encoder"),
     }
     .with_rate_control(RateControl::Cqp { qp: 22 })
 }

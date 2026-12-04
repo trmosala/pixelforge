@@ -74,6 +74,11 @@ impl EncodeProfile {
             Codec::H264 => vk::VideoCodecOperationFlagsKHR::ENCODE_H264,
             Codec::H265 => vk::VideoCodecOperationFlagsKHR::ENCODE_H265,
             Codec::AV1 => vk::VideoCodecOperationFlagsKHR::ENCODE_AV1,
+            Codec::VP9 => {
+                return Err(PixelForgeError::InvalidInput(
+                    "VP9 encoding is not supported".to_string(),
+                ));
+            }
         };
         if config.bit_depth == BitDepth::Twelve {
             return Err(PixelForgeError::InvalidInput(
@@ -116,7 +121,10 @@ impl EncodeProfile {
         let codec_profile: *mut vk::BaseOutStructure = match config.codec {
             Codec::H264 => (&mut chain_ref.h264 as *mut vk::VideoEncodeH264ProfileInfoKHR).cast(),
             Codec::H265 => (&mut chain_ref.h265 as *mut vk::VideoEncodeH265ProfileInfoKHR).cast(),
-            Codec::AV1 => (&mut chain_ref.av1 as *mut vk::VideoEncodeAV1ProfileInfoKHR).cast(),
+            // VP9 returned above.
+            Codec::AV1 | Codec::VP9 => {
+                (&mut chain_ref.av1 as *mut vk::VideoEncodeAV1ProfileInfoKHR).cast()
+            }
         };
         let usage: *mut vk::BaseOutStructure =
             (&mut chain_ref.usage as *mut vk::VideoEncodeUsageInfoKHR).cast();

@@ -1,6 +1,7 @@
 //! The AV1 structures of a decode command.
 
 use ash::vk;
+use ash::vk::TaggedStructure;
 use ash::vk::native::StdVideoDecodeAV1ReferenceInfo;
 
 use super::consts::REFS_PER_FRAME;
@@ -34,6 +35,13 @@ impl RecordCodec for Av1Record {
 
     fn dpb_slot(std: &'static StdVideoDecodeAV1ReferenceInfo) -> Self::DpbSlot {
         vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(std)
+    }
+
+    fn chain_dpb_slot(
+        slot: vk::VideoReferenceSlotInfoKHR<'static>,
+        dpb: &'static mut Self::DpbSlot,
+    ) -> vk::VideoReferenceSlotInfoKHR<'static> {
+        slot.push(dpb)
     }
 
     fn picture_info(

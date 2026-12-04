@@ -24,11 +24,9 @@ pub(crate) trait RecordCodec {
     /// The Std reference info of one DPB slot.
     type RefStd: Copy + 'static;
     /// The codec's `Vk...DpbSlotInfoKHR`, which points at a [`Self::RefStd`].
-    type DpbSlot: Copy
-        + Default
-        + 'static
-        + vk::Extends<vk::VideoReferenceSlotInfoKHR<'static>>
-        + TaggedStructure<'static>;
+    /// `()` for a codec that describes its references in the picture info
+    /// alone (VP9).
+    type DpbSlot: Copy + Default + 'static;
     /// What the codec's picture info points at: the Std picture info and
     /// anything it points at in turn. Kept in the record, so it stays in place
     /// until the submission has completed.
@@ -41,6 +39,13 @@ pub(crate) trait RecordCodec {
 
     /// A DPB slot info pointing at `std`.
     fn dpb_slot(std: &'static Self::RefStd) -> Self::DpbSlot;
+
+    /// `slot` with `dpb` chained to it, or as it is for a codec without a
+    /// DPB slot info.
+    fn chain_dpb_slot(
+        slot: vk::VideoReferenceSlotInfoKHR<'static>,
+        dpb: &'static mut Self::DpbSlot,
+    ) -> vk::VideoReferenceSlotInfoKHR<'static>;
 
     /// The picture info for `picture`, whose slices or tiles start at
     /// `offsets` in the bitstream buffer.
@@ -235,14 +240,11 @@ impl<C: RecordCodec> DecodeRecord<C> {
             for i in 0..n {
                 let slot = self.refs[i].0 as i32;
                 let resource = stable(&self.ref_resources[i]);
-                self.begin_slots[i] = vk::VideoReferenceSlotInfoKHR::default()
+                let info = vk::VideoReferenceSlotInfoKHR::default()
                     .slot_index(slot)
-                    .picture_resource(resource)
-                    .push(stable_mut(&mut self.begin_dpb[i]));
-                self.decode_slots[i] = vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(slot)
-                    .picture_resource(resource)
-                    .push(stable_mut(&mut self.decode_dpb[i]));
+                    .picture_resource(resource);
+                self.begin_slots[i] = C::chain_dpb_slot(info, stable_mut(&mut self.begin_dpb[i]));
+                self.decode_slots[i] = C::chain_dpb_slot(info, stable_mut(&mut self.decode_dpb[i]));
             }
             // The slot being reconstructed is listed to `begin` with slot index
             // -1: it is not active until the decode's setup slot activates it,
@@ -252,10 +254,12 @@ impl<C: RecordCodec> DecodeRecord<C> {
             self.begin_slots[n] = vk::VideoReferenceSlotInfoKHR::default()
                 .slot_index(-1)
                 .picture_resource(stable(&self.setup_resource));
-            self.setup_slot = vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(p.setup_slot as i32)
-                .picture_resource(stable(&self.setup_resource))
-                .push(stable_mut(&mut self.setup_dpb));
+            self.setup_slot = C::chain_dpb_slot(
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(p.setup_slot as i32)
+                    .picture_resource(stable(&self.setup_resource)),
+                stable_mut(&mut self.setup_dpb),
+            );
 
             self.pic_info =
                 C::picture_info(stable_mut(&mut self.picture), stable(&self.offsets[..]));

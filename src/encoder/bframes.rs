@@ -84,6 +84,7 @@ fn implemented(codec: Codec, vendor_id: u32) -> BFrameSupport {
     match codec {
         Codec::H264 if vendor_id != NVIDIA => BFrameSupport::Flat,
         Codec::H264 | Codec::H265 | Codec::AV1 => BFrameSupport::Pyramid,
+        Codec::VP9 => BFrameSupport::None,
     }
 }
 

@@ -83,6 +83,44 @@ where
     Ok(())
 }
 
+/// The chunks of an IVF file: a 32-byte file header, then each chunk behind
+/// a 12-byte header holding its size and timestamp.
+pub fn ivf_chunks(data: &[u8]) -> Vec<&[u8]> {
+    assert_eq!(&data[..4], b"DKIF", "not an IVF file");
+    let mut pos = u16::from_le_bytes([data[6], data[7]]) as usize;
+    let mut chunks = Vec::new();
+    while pos + 12 <= data.len() {
+        let size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        chunks.push(&data[pos + 12..pos + 12 + size]);
+        pos += 12 + size;
+    }
+    chunks
+}
+
+/// Decode container chunks, one per call, and hand every frame to
+/// `on_frame`, in presentation order. Each frame's `pts` is the index of the
+/// chunk that showed it.
+pub fn decode_chunks<F>(
+    decoder: &mut Decoder,
+    chunks: &[&[u8]],
+    mut on_frame: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnMut(DecodedFrame) -> Result<(), Box<dyn std::error::Error>>,
+{
+    for (i, chunk) in chunks.iter().enumerate() {
+        decoder.decode(chunk, i as u64)?;
+        while let FramePoll::Frame(frame) = decoder.try_next_frame()? {
+            on_frame(frame)?;
+        }
+    }
+    decoder.finish()?;
+    while let Some(frame) = pollster::block_on(decoder.next_frame())? {
+        on_frame(frame)?;
+    }
+    Ok(())
+}
+
 /// Write one decoded frame as NV12 to `output`, when an output is set.
 pub fn write_nv12(
     frame: &DecodedFrame,

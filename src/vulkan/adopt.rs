@@ -162,6 +162,8 @@ impl EncodePlan {
                 Codec::H264 => ash::khr::video_encode_h264::NAME,
                 Codec::H265 => ash::khr::video_encode_h265::NAME,
                 Codec::AV1 => ash::khr::video_encode_av1::NAME,
+                // Never among the codecs an encode plan holds.
+                Codec::VP9 => continue,
             });
         }
         if self.push_descriptor {
@@ -185,6 +187,7 @@ impl EncodePlan {
             ycbcr_2plane_444_formats: self.ycbcr_2plane_444,
             video_encode_av1: self.codecs.contains(&Codec::AV1),
             video_encode_rgb_conversion: self.rgb_conversion,
+            video_decode_vp9: false,
         }
     }
 }
@@ -313,14 +316,19 @@ impl AdoptPlan {
     }
 
     fn features(&self) -> DeviceFeatures {
-        self.encode
+        let features = self
+            .encode
             .as_ref()
             .map(EncodePlan::features)
             .unwrap_or(DeviceFeatures {
                 synchronization2: true,
                 timeline_semaphore: true,
                 ..DeviceFeatures::default()
-            })
+            });
+        DeviceFeatures {
+            video_decode_vp9: self.decode.is_some() && self.decode_codecs.contains(&Codec::VP9),
+            ..features
+        }
     }
 }
 

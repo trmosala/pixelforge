@@ -53,7 +53,9 @@ cargo run -p pixelforge-tools --bin decode -- tests/data/bframes.264 out.yuv \
 ```
 
 The `decode` tool picks the codec from the extension (`.264`, `.265`,
-`.obu`, `.ivf`). For AV1 the reference is dav1d, and `-noautoscale` keeps a
+`.obu`, `.ivf`; an IVF file names AV1 or VP9 itself). VP9 comes in IVF only,
+is compared with ffmpeg's own `vp9` decoder, and `tests/data/vp9/make_fixtures.sh`
+makes its fixtures. For AV1 the reference is dav1d, and `-noautoscale` keeps a
 stream that changes size from being scaled to its first size (it applies to
 any codec; H.264 and H.265 streams in `tests/data` do not change size):
 

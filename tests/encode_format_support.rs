@@ -11,6 +11,7 @@ fn config(codec: Codec, chroma_format: ChromaFormat, bit_depth: BitDepth) -> Enc
         Codec::H264 => EncodeConfig::h264(1280, 720),
         Codec::H265 => EncodeConfig::h265(1280, 720),
         Codec::AV1 => EncodeConfig::av1(1280, 720),
+        Codec::VP9 => unreachable!("VP9 has no encoder"),
     }
     .with_chroma_format(chroma_format)
     .with_bit_depth(bit_depth)

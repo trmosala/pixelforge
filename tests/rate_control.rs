@@ -108,6 +108,7 @@ fn run(
         Codec::H264 => EncodeConfig::h264(WIDTH, HEIGHT),
         Codec::H265 => EncodeConfig::h265(WIDTH, HEIGHT),
         Codec::AV1 => EncodeConfig::av1(WIDTH, HEIGHT),
+        Codec::VP9 => unreachable!("VP9 has no encoder"),
     }
     .with_rate_control(RateControl::Cbr { bitrate: HIGH })
     .with_frame_rate(FRAME_RATE, 1)

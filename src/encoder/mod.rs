@@ -57,6 +57,8 @@ pub enum Codec {
     H265,
     /// AV1 codec.
     AV1,
+    /// VP9 codec. Decoding only: no encoder is made for it.
+    VP9,
 }
 
 /// Chroma subsampling: how many chroma samples there are per luma sample.
@@ -165,7 +167,7 @@ impl RateControl {
             qp: match codec {
                 Codec::H264 => DEFAULT_H264_QP,
                 Codec::H265 => DEFAULT_H265_QP,
-                Codec::AV1 => DEFAULT_AV1_Q_INDEX,
+                Codec::AV1 | Codec::VP9 => DEFAULT_AV1_Q_INDEX,
             },
         }
     }

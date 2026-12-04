@@ -24,7 +24,7 @@ use std::path::Path;
 
 #[allow(dead_code)]
 mod common;
-use common::{decode_stream, write_nv12};
+use common::{decode_chunks, decode_stream, ivf_chunks, write_nv12};
 
 use pixelforge::decoder::{DecodeConfig, Decoder, FramePoll};
 use pixelforge::{Codec, VideoContextBuilder};
@@ -61,11 +61,23 @@ fn check(codec: Codec, name: &str, pix_fmt: &str) -> Result<(), Box<dyn std::err
         .build()?;
     let mut readback = Some(pixelforge::YuvDownloader::new(&context)?);
     let mut output = Some(File::create(&output_path)?);
-    let mut decoder = Decoder::new(context, DecodeConfig::new(codec).with_byte_stream())?;
     let stream = std::fs::read(&input)?;
-    let decoded = decode_stream(&mut decoder, &stream, |frame| {
-        write_nv12(&frame, &mut readback, &mut output)
-    });
+    let mut frames = 0u64;
+    let decoded = if codec == Codec::VP9 {
+        // VP9 has no byte stream: the IVF chunks are fed as they are, and
+        // each must show exactly one frame, stamped with its chunk's index.
+        let mut decoder = Decoder::new(context, DecodeConfig::new(codec))?;
+        decode_chunks(&mut decoder, &ivf_chunks(&stream), |frame| {
+            assert_eq!(frame.pts(), frames, "{name}: frame from the wrong chunk");
+            frames += 1;
+            write_nv12(&frame, &mut readback, &mut output)
+        })
+    } else {
+        let mut decoder = Decoder::new(context, DecodeConfig::new(codec).with_byte_stream())?;
+        decode_stream(&mut decoder, &stream, |frame| {
+            write_nv12(&frame, &mut readback, &mut output)
+        })
+    };
     // Film grain is an optional part of the AV1 decode profile. A device
     // without it reports the profile as not supported when the stream asks
     // for it, which is correct, so there is nothing to compare.
@@ -173,6 +185,15 @@ stream_tests! {
     h265_rext444_10: Codec::H265, "rext444_10.265", "p410le";
     h265_rext420_12: Codec::H265, "rext420_12.265", "p012le";
     h265_rext444_12: Codec::H265, "rext444_12.265", "p412le";
+    vp9_altref: Codec::VP9, "vp9/altref.ivf", "nv12";
+    vp9_multiarf: Codec::VP9, "vp9/multiarf.ivf", "nv12";
+    vp9_realtime: Codec::VP9, "vp9/realtime.ivf", "nv12";
+    vp9_errres: Codec::VP9, "vp9/errres.ivf", "nv12";
+    vp9_tiles: Codec::VP9, "vp9/tiles.ivf", "nv12";
+    vp9_segments: Codec::VP9, "vp9/segments.ivf", "nv12";
+    vp9_lossless: Codec::VP9, "vp9/lossless.ivf", "nv12";
+    vp9_layers: Codec::VP9, "vp9/layers.ivf", "nv12";
+    vp9_intraonly: Codec::VP9, "vp9/intraonly.ivf", "nv12";
     av1_altref: Codec::AV1, "av1/aom_altref.obu", "nv12";
     av1_tiles: Codec::AV1, "av1/aom_tiles.obu", "nv12";
     av1_tilegroups: Codec::AV1, "av1/aom_tilegroups.obu", "nv12";
@@ -540,5 +561,99 @@ fn copied_pictures_wait_for_decode_fences() -> Result<(), Box<dyn std::error::Er
         !messages.contains("vkResetFences()"),
         "reset a pending fence"
     );
+    Ok(())
+}
+
+/// Profiles 1 and 2 are valid VP9 this decoder does not implement. They are
+/// refused as unsupported, which a caller may answer with another decoder,
+/// before the device is asked for anything.
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn vp9_other_profiles_are_refused_as_unsupported() -> Result<(), Box<dyn std::error::Error>> {
+    common::init_logging();
+    for name in ["profile1.ivf", "profile2.ivf"] {
+        let context = VideoContextBuilder::new()
+            .app_name("pixelforge-decode-vp9-profiles")
+            .require_decode(Codec::VP9)
+            .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
+            .build()?;
+        let mut decoder = Decoder::new(context, DecodeConfig::new(Codec::VP9))?;
+        let stream = std::fs::read(Path::new("tests/data/vp9").join(name))?;
+        let error = decode_chunks(&mut decoder, &ivf_chunks(&stream), |_| Ok(()))
+            .expect_err("a profile other than 0 was decoded");
+        assert!(
+            matches!(
+                error.downcast_ref::<pixelforge::PixelForgeError>(),
+                Some(pixelforge::PixelForgeError::Unsupported(_))
+            ),
+            "{name}: {error}"
+        );
+        println!("{name} refused: {error}");
+    }
+    Ok(())
+}
+
+/// VP9 after a discontinuity: frames that need a key frame are reported and
+/// not decoded, and replay from a key frame matches a decoder started there,
+/// through hidden frames and `show_existing_frame`.
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn reset_vp9_multiarf() -> Result<(), Box<dyn std::error::Error>> {
+    use pixelforge::decoder::DecodeStatus;
+
+    common::init_logging();
+    let stream = include_bytes!("data/vp9/multiarf.ivf");
+    let chunks = ivf_chunks(stream);
+    let keys: Vec<usize> = (0..chunks.len())
+        .filter(|&i| {
+            pixelforge::decoder::vp9_chunk_info(chunks[i])
+                .unwrap()
+                .starts_with_key_frame
+        })
+        .collect();
+    assert!(keys.len() >= 2, "the stream has a second key frame");
+    let seek = keys[1];
+    let context = VideoContextBuilder::new()
+        .app_name("pixelforge-decode-vp9-reset")
+        .require_decode(Codec::VP9)
+        .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
+        .build()?;
+    let mut readback = pixelforge::YuvDownloader::new(&context)?;
+    let mut fresh = Decoder::new(context.clone(), DecodeConfig::new(Codec::VP9))?;
+    let mut decoder = Decoder::new(context, DecodeConfig::new(Codec::VP9))?;
+
+    // A decoder that has seen no key frame decodes nothing.
+    assert_eq!(decoder.decode(chunks[1], 0)?, DecodeStatus::NeedsKeyframe);
+    for (i, chunk) in chunks[..seek + 3].iter().enumerate() {
+        assert_eq!(decoder.decode(chunk, i as u64)?, DecodeStatus::Decoded);
+    }
+    decoder.reset()?;
+    while let FramePoll::Frame(frame) = decoder.try_next_frame()? {
+        assert!(frame.pts() < 1000, "a frame from before the reset");
+    }
+    // Neither does one that was reset, until a key frame.
+    assert_eq!(
+        decoder.decode(chunks[seek + 1], 999)?,
+        DecodeStatus::NeedsKeyframe
+    );
+
+    let mut count = 0;
+    for (i, chunk) in chunks.iter().enumerate().skip(seek) {
+        let pts = 1000 + i as u64;
+        assert_eq!(decoder.decode(chunk, pts)?, DecodeStatus::Decoded);
+        assert_eq!(fresh.decode(chunk, pts)?, DecodeStatus::Decoded);
+        let frame = pollster::block_on(decoder.next_frame())?.expect("a frame per chunk");
+        let expected = pollster::block_on(fresh.next_frame())?.expect("a frame per chunk");
+        assert_eq!((frame.pts(), expected.pts()), (pts, pts), "chunk {i}");
+        assert_eq!(frame.is_keyframe(), expected.is_keyframe(), "chunk {i}");
+        assert_eq!(frame.is_keyframe(), keys.contains(&i), "chunk {i}");
+        let (actual, expected) = (readback.download(&frame)?, readback.download(&expected)?);
+        assert!(
+            actual.y == expected.y && actual.uv == expected.uv,
+            "chunk {i} differs after the reset"
+        );
+        count += 1;
+    }
+    assert_eq!(count, chunks.len() - seek);
     Ok(())
 }

@@ -18,6 +18,7 @@ struct ProfileChain {
     h264: vk::VideoDecodeH264ProfileInfoKHR<'static>,
     h265: vk::VideoDecodeH265ProfileInfoKHR<'static>,
     av1: vk::VideoDecodeAV1ProfileInfoKHR<'static>,
+    vp9: vk::VideoDecodeVP9ProfileInfoKHR<'static>,
 }
 
 // SAFETY: the raw pointer in the chain only points into the same boxed
@@ -26,7 +27,7 @@ unsafe impl Send for DecodeProfile {}
 
 impl DecodeProfile {
     /// The profile that says whether a device decodes `codec` at all: 8-bit
-    /// 4:2:0 in H.264 High, H.265 Main or AV1 Main.
+    /// 4:2:0 in H.264 High, H.265 Main, AV1 Main or VP9 profile 0.
     pub(crate) fn base(codec: Codec) -> Self {
         let (chroma, depth) = (ChromaFormat::Yuv420, BitDepth::Eight);
         match codec {
@@ -43,6 +44,11 @@ impl DecodeProfile {
             Codec::AV1 => Self::av1(
                 ash::vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN,
                 false,
+                chroma,
+                depth,
+            ),
+            Codec::VP9 => Self::vp9(
+                ash::vk::native::StdVideoVP9Profile_STD_VIDEO_VP9_PROFILE_0,
                 chroma,
                 depth,
             ),
@@ -91,11 +97,24 @@ impl DecodeProfile {
         Self(chain)
     }
 
+    /// A VP9 decode profile.
+    pub(crate) fn vp9(
+        std_profile: ash::vk::native::StdVideoVP9Profile,
+        chroma_format: ChromaFormat,
+        bit_depth: BitDepth,
+    ) -> Self {
+        let mut chain = Self::chain(Codec::VP9, chroma_format, bit_depth);
+        chain.vp9 = vk::VideoDecodeVP9ProfileInfoKHR::default().std_profile(std_profile);
+        chain.info.p_next = (&chain.vp9 as *const vk::VideoDecodeVP9ProfileInfoKHR).cast();
+        Self(chain)
+    }
+
     fn chain(codec: Codec, chroma_format: ChromaFormat, bit_depth: BitDepth) -> Box<ProfileChain> {
         let operation = match codec {
             Codec::H264 => vk::VideoCodecOperationFlagsKHR::DECODE_H264,
             Codec::H265 => vk::VideoCodecOperationFlagsKHR::DECODE_H265,
             Codec::AV1 => vk::VideoCodecOperationFlagsKHR::DECODE_AV1,
+            Codec::VP9 => vk::VideoCodecOperationFlagsKHR::DECODE_VP9,
         };
         let depth: vk::VideoComponentBitDepthFlagsKHR = bit_depth.into();
         Box::new(ProfileChain {
@@ -107,6 +126,7 @@ impl DecodeProfile {
             h264: vk::VideoDecodeH264ProfileInfoKHR::default(),
             h265: vk::VideoDecodeH265ProfileInfoKHR::default(),
             av1: vk::VideoDecodeAV1ProfileInfoKHR::default(),
+            vp9: vk::VideoDecodeVP9ProfileInfoKHR::default(),
         })
     }
 

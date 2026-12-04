@@ -71,6 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Codec::H264 => "output.h264",
             Codec::H265 => "output.h265",
             Codec::AV1 => "output.av1",
+            Codec::VP9 => unreachable!("VP9 has no encoder"),
         }
         .to_string()
     });
