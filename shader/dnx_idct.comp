@@ -1,6 +1,10 @@
-// Reconstruct one 4:2:2 macroblock: eight lanes per block, eight blocks.
+// Reconstruct one macroblock: eight lanes per block. BLOCKS is 8 for 4:2:2,
+// the default, and 12 for 4:4:4, which is compiled to dnx_idct444.spv.
 #version 450
-layout(local_size_x = 64) in;
+#ifndef BLOCKS
+#define BLOCKS 8
+#endif
+layout(local_size_x = 8 * BLOCKS) in;
 #define COEFFICIENT_ACCESS readonly
 #include "dnx_common.glsl"
 layout(binding = 4, r32ui) uniform writeonly uimage2D lumaImage;
@@ -18,28 +22,35 @@ const uint zigzag[64] = uint[](
     58, 59, 52, 45, 38, 31, 39, 46,
     53, 60, 61, 54, 47, 55, 62, 63);
 
-// The 10-bit integer transform of FFmpeg's simple IDCT, which its dnxhd
-// decoder uses. Sums wrap at 32 bits and the row pass narrows to 16, as there.
-const int W1 = 22725, W2 = 21407, W3 = 19265, W4 = 16384, W5 = 12873, W6 = 8867, W7 = 4520;
-const int ROW_SHIFT = 12, COL_SHIFT = 19;
+// The 8- and 10-bit integer transforms of FFmpeg's simple IDCT, which its
+// dnxhd decoder uses. Sums wrap at 32 bits and the row pass narrows to 16, as
+// there. The two depths differ in W3, W4 and the shifts.
+const int W1 = 22725, W2 = 21407, W5 = 12873, W6 = 8867, W7 = 4520;
 
-shared int coefficients[512];
+shared int coefficients[64 * BLOCKS];
 
 int narrow(int value) { return (value << 16) >> 16; }
 
 void main() {
-    if (!workspaceFits()) return;
+    if (!workspaceFits() || pc.blocks != uint(BLOCKS)) return;
+    bool deep = pc.depth != 8u;
+    int W3 = deep ? 19265 : 19266, W4 = deep ? 16384 : 16383;
+    int ROW_SHIFT = deep ? 12 : 11, COL_SHIFT = deep ? 19 : 20;
     uint mb = gl_WorkGroupID.y * pc.mbWidth + gl_WorkGroupID.x;
     uint n = gl_LocalInvocationIndex / 8, lane = gl_LocalInvocationIndex % 8;
-    uint slot = 64 * (8 * mb + n), base = 64 * n;
+    uint slot = 64 * (pc.blocks * mb + n), base = 64 * n;
     for (uint j = 0; j < 8; ++j) coefficients[base + 8 * lane + j] = 0;
     barrier();
 
     uint header = scratch[slot];
     uint tokens = (header >> 16) & 63u;
-    bool luma = (n & 2u) == 0;
+    uint component = componentOf(n);
+    bool luma = component == 0;
     uint weights = WEIGHTS + (luma ? 0 : 64);
-    int scale = int(scratch[512 * pc.mbWidth * pc.mbHeight + mb] & 0x7ffu);
+    int scale = int(scratch[64 * pc.blocks * pc.mbWidth * pc.mbHeight + mb] & 0x7ffu);
+    // Round with half of the dropped bits. At a shift of 6 a weight of 32
+    // already holds that half.
+    int bias = pc.levelShift == 4u ? 8 : 32;
     if (lane == 0) coefficients[base] = narrow(int(header));
     for (uint t = lane; t < tokens; t += 8) {
         uint token = scratch[slot + 1 + t];
@@ -47,8 +58,8 @@ void main() {
         int weight = int(meta[weights + i]);
         int step = scale * weight;
         int level = int(token >> 7) * step + (step >> 1);
-        if (weight != 32) level += 32;
-        level >>= 6;
+        if (bias != 32 || weight != 32) level += bias;
+        level >>= int(pc.levelShift);
         coefficients[base + zigzag[i]] = narrow((token & 64u) != 0 ? -level : level);
     }
     barrier();
@@ -58,6 +69,9 @@ void main() {
         int c0 = coefficients[r], c1 = coefficients[r + 1], c2 = coefficients[r + 2],
             c3 = coefficients[r + 3], c4 = coefficients[r + 4], c5 = coefficients[r + 5],
             c6 = coefficients[r + 6], c7 = coefficients[r + 7];
+        // A row holding only its first coefficient is that value shifted,
+        // which at 8 bits is not what the sums below give.
+        bool only = (c1 | c2 | c3 | c4 | c5 | c6 | c7) == 0;
         int a0 = W4 * c0 + (1 << (ROW_SHIFT - 1));
         int a1 = a0 + W6 * c2 - W4 * c4 - W2 * c6;
         int a2 = a0 - W6 * c2 - W4 * c4 + W2 * c6;
@@ -67,14 +81,10 @@ void main() {
         int b1 = W3 * c1 - W7 * c3 - W1 * c5 - W5 * c7;
         int b2 = W5 * c1 - W1 * c3 + W7 * c5 + W3 * c7;
         int b3 = W7 * c1 - W5 * c3 + W3 * c5 - W1 * c7;
-        coefficients[r] = narrow((a0 + b0) >> ROW_SHIFT);
-        coefficients[r + 1] = narrow((a1 + b1) >> ROW_SHIFT);
-        coefficients[r + 2] = narrow((a2 + b2) >> ROW_SHIFT);
-        coefficients[r + 3] = narrow((a3 + b3) >> ROW_SHIFT);
-        coefficients[r + 4] = narrow((a3 - b3) >> ROW_SHIFT);
-        coefficients[r + 5] = narrow((a2 - b2) >> ROW_SHIFT);
-        coefficients[r + 6] = narrow((a1 - b1) >> ROW_SHIFT);
-        coefficients[r + 7] = narrow((a0 - b0) >> ROW_SHIFT);
+        int row[8] = int[](a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0);
+        int dc = narrow(c0 << (deep ? 2 : 3));
+        for (uint j = 0; j < 8; ++j)
+            coefficients[r + j] = only ? dc : narrow(row[j] >> ROW_SHIFT);
     }
     barrier();
 
@@ -92,16 +102,19 @@ void main() {
     int b2 = W5 * c1 - W1 * c3 + W7 * c5 + W3 * c7;
     int b3 = W7 * c1 - W5 * c3 + W3 * c5 - W1 * c7;
     int column[8] = int[](a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0);
-    // Luma blocks sit two across. Each chroma plane holds one column of blocks.
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(luma ? 16 : 8, 16)
-        + ivec2((luma ? 8 * int(n & 1u) : 0) + int(lane), 8 * int(n >> 2));
+    // Blocks sit two across, except in the half-width chroma planes of 4:2:2,
+    // which hold one column of blocks. The lower half follows the upper.
+    bool wide = luma || BLOCKS == 12;
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(wide ? 16 : 8, 16)
+        + ivec2((wide ? 8 * int(n & 1u) : 0) + int(lane), 8 * int(n / uint(BLOCKS / 2)));
     ivec2 extent = luma ? imageSize(lumaImage) : imageSize(cbImage);
+    int top = (1 << pc.depth) - 1;
     for (int y = 0; y < 8; ++y) {
         ivec2 xy = origin + ivec2(0, y);
         if (any(greaterThanEqual(xy, extent))) continue;
-        uvec4 code = uvec4(uint(clamp(column[y] >> COL_SHIFT, 0, 1023)));
+        uvec4 code = uvec4(uint(clamp(column[y] >> COL_SHIFT, 0, top)));
         if (luma) imageStore(lumaImage, xy, code);
-        else if ((n & 1u) == 0) imageStore(cbImage, xy, code);
+        else if (component == 1) imageStore(cbImage, xy, code);
         else imageStore(crImage, xy, code);
     }
 }

@@ -13,14 +13,17 @@ and writes native integer samples directly to a frame-owned image. The
 bitstream syntax, codebooks, scan, IDCT and alpha coding follow SMPTE RDD
 36:2022 sections 5–7.
 
-**dnx.comp**, **dnx_idct.comp** — DNxHR HQX at 10-bit 4:2:2 (SMPTE ST 2019-1,
-compression ID 1271). `dnx.comp` runs one invocation per macroblock row: the
+**dnx.comp**, **dnx_idct.comp** — progressive DNxHD and DNxHR (SMPTE ST
+2019-1) at 8 and 10 bits, 4:2:2 and YCbCr 4:4:4. `dnx.comp` runs one invocation per macroblock row: the
 frame header gives each row its own offset and DC prediction restarts there,
 so rows decode in parallel, while the codes inside a row are sequential. It
 writes each block's DC and its level tokens to a workspace. `dnx_idct.comp`
-runs one workgroup per macroblock, dequantizes, and applies the 10-bit integer
-transform of FFmpeg's simple IDCT, so every sample equals FFmpeg's C decoder.
-The code tables come from the host in the metadata buffer.
+runs one workgroup per macroblock, dequantizes, and applies the 8- or 10-bit
+integer transform of FFmpeg's simple IDCT, so every sample equals FFmpeg's C
+decoder. The profile's code tables and weights come from the host in the
+metadata buffer, and its block count, depth and level shift as push constants.
+`dnx_idct444.spv` is `dnx_idct.comp` compiled with `-DBLOCKS=12` for the
+12-block macroblocks of 4:4:4.
 
 ```bash
 ffmpeg -i clip.mov -map 0:v:0 -c:v copy -f data frames.dnx

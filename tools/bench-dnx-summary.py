@@ -39,7 +39,7 @@ for clip in clips:
         label = "A, FFmpeg CPU + upload" if side == "cpu" else "B, compute + GPU copy"
         idle = "yes" if all(gates) else f"NO ({gates.count(False)} of {len(gates)} not idle)"
         print(
-            f"| {clip} ({runs[0]['width']}x{runs[0]['height']}, {runs[0]['frames']} frames) | {label} | {len(runs)} "
+            f"| {clip} ({runs[0]['width']}x{runs[0]['height']}, {runs[0].get('streams', 1)} x {runs[0]['frames']} frames) | {label} | {len(runs)} "
             f"| {frame[0]:.3f} ({frame[1]:.3f}–{frame[2]:.3f}) | {frame[3]:.3f} "
             f"| {decode[0]:.3f} ({decode[1]:.3f}–{decode[2]:.3f}) | {decode[3]:.3f} | {idle} |"
         )

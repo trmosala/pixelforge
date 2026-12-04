@@ -1,4 +1,4 @@
-//! One command buffer, one descriptor set and the two compute pipelines of a slot.
+//! One command buffer, one descriptor set and the compute pipelines of a slot.
 
 use super::super::prores::{ProResPlane, commands::Commands};
 use crate::{
@@ -15,7 +15,8 @@ pub(super) struct Pipeline {
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
     pub entropy: vk::Pipeline,
-    pub idct: vk::Pipeline,
+    /// Reconstruction of the 8-block macroblocks of 4:2:2 and the 12 of 4:4:4.
+    pub idct: [vk::Pipeline; 2],
 }
 
 impl Pipeline {
@@ -44,7 +45,7 @@ impl Pipeline {
             set: vk::DescriptorSet::null(),
             layout: vk::PipelineLayout::null(),
             entropy: vk::Pipeline::null(),
-            idct: vk::Pipeline::null(),
+            idct: [vk::Pipeline::null(); 2],
         };
         let d = ctx.device();
         let buffer = vk::DescriptorType::STORAGE_BUFFER;
@@ -96,7 +97,7 @@ impl Pipeline {
             let range = [vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::COMPUTE,
                 offset: 0,
-                size: 8,
+                size: 20,
             }];
             p.layout = d
                 .create_pipeline_layout(
@@ -134,17 +135,20 @@ impl Pipeline {
                 })?[0])
             };
             p.entropy = make_pipeline(include_bytes!("../../../shader/dnx.spv"))?;
-            p.idct = make_pipeline(include_bytes!("../../../shader/dnx_idct.spv"))?;
+            p.idct[0] = make_pipeline(include_bytes!("../../../shader/dnx_idct.spv"))?;
+            p.idct[1] = make_pipeline(include_bytes!("../../../shader/dnx_idct444.spv"))?;
         }
         Ok(p)
     }
 
-    /// Point the idle slot's set at this picture and bind it with its size.
+    /// Point the idle slot's set at this picture and bind it with the shaders'
+    /// parameters: macroblocks across and down, blocks per macroblock, sample
+    /// depth and level shift.
     pub fn bind(
         &self,
         buffers: &[vk::DescriptorBufferInfo; 4],
         planes: &[ProResPlane],
-        macroblocks: [u32; 2],
+        parameters: [u32; 5],
     ) {
         let d = self.commands.ctx.device();
         let cmd = self.commands.cmd;
@@ -189,7 +193,7 @@ impl Pipeline {
                 self.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                macroblocks.map(u32::to_ne_bytes).as_flattened(),
+                parameters.map(u32::to_ne_bytes).as_flattened(),
             );
         }
     }
@@ -199,7 +203,9 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe {
             let d = self.commands.ctx.device();
-            d.destroy_pipeline(self.idct, None);
+            for idct in self.idct {
+                d.destroy_pipeline(idct, None);
+            }
             d.destroy_pipeline(self.entropy, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_pool(self.descriptors, None);

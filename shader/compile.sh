@@ -28,3 +28,6 @@ for path in shader/prores shader/prores_idct shader/dnx shader/dnx_idct examples
     FILE_SIZE=$(stat -c%s "$EXAMPLE_SPV" 2>/dev/null || stat -f%z "$EXAMPLE_SPV" 2>/dev/null)
     echo "Written $FILE_SIZE bytes to $EXAMPLE_SPV"
 done
+# The 12-block macroblocks of DNx 4:4:4.
+glslc -x glsl --target-env=vulkan1.1 -O -DBLOCKS=12 \
+    "$PROJECT_ROOT/shader/dnx_idct.comp" -o "$PROJECT_ROOT/shader/dnx_idct444.spv"

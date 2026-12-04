@@ -1,10 +1,11 @@
-//! Progressive Avid DNxHR HQX (SMPTE ST 2019-1, compression ID 1271) at
-//! 10-bit 4:2:2, decoded with Vulkan compute.
+//! Progressive Avid DNxHD and DNxHR (SMPTE ST 2019-1), decoded with Vulkan
+//! compute: DNxHD at 8 and 10 bits and DNxHR LB, SQ, HQ and HQX, all 4:2:2,
+//! and DNxHR 444 as 10-bit YCbCr.
 //!
 //! A frame carries one independent bit stream per macroblock row. One shader
 //! invocation reads each row, and a second pass reconstructs every macroblock
-//! in parallel. The integer inverse transform matches FFmpeg's `dnxhd` decoder
-//! bit for bit. Other compression IDs, depths, 4:4:4, alpha and interlace are
+//! in parallel. The integer inverse transforms match FFmpeg's `dnxhd` decoder
+//! bit for bit. 12-bit, RGB-coded 4:4:4, DNxHD 444, alpha and interlace are
 //! rejected before any GPU work.
 
 mod parser;
@@ -17,17 +18,17 @@ use crate::{
     VideoContext,
     error::{PixelForgeError, Result},
 };
-pub use parser::MAX_FRAME_BYTES;
+pub use parser::{MAX_FRAME_BYTES, frame_size};
 use thiserror::Error;
 
 /// Frame syntax errors detected before submission or during bounded GPU entropy decoding.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DnxError {
-    #[error("expected a DNxHR frame header")]
+    #[error("expected a DNxHD or DNxHR frame header")]
     Identifier,
-    #[error("unsupported DNx compression ID {0} (only DNxHR HQX, 1271)")]
+    #[error("unsupported DNx compression ID {0}: interlaced, DNxHD 444 or unknown")]
     CompressionId(u32),
-    #[error("unsupported DNx bit depth code {0} (only 10-bit)")]
+    #[error("unsupported DNx bit depth code {0}: the profile has another depth, or it is 12-bit")]
     Depth(u8),
     #[error("unsupported DNx chroma format or colour transform flags {0:#04x}")]
     Chroma(u8),
@@ -43,9 +44,10 @@ pub enum DnxError {
     Entropy { row: u32 },
 }
 
-/// One decoded frame: Y, Cb and Cr as R32_UINT images holding 10-bit codes in
-/// the low bits, with chroma at half width. Ownership, layouts and queue
-/// synchronization are those of [`ProResFrame`].
+/// One decoded frame: Y, Cb and Cr as R32_UINT images holding 8- or 10-bit
+/// codes in the low bits, with chroma at half width unless the profile is
+/// 4:4:4. Ownership, layouts and queue synchronization are those of
+/// [`ProResFrame`].
 pub type DnxFrame = ProResFrame;
 
 /// Frame-aligned compute decoder. [`decode`](Self::decode) completes one
@@ -122,8 +124,8 @@ impl DnxDecoder {
         result.map(Some)
     }
 
-    /// Download tightly packed, row-major 10-bit codes per plane, on the
-    /// context's transfer queue.
+    /// Download tightly packed, row-major codes per plane, on the context's
+    /// transfer queue.
     pub fn download(&mut self, frame: &mut DnxFrame) -> Result<Vec<Vec<u16>>> {
         readback::download(&mut self.transfer, frame)
     }

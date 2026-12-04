@@ -46,14 +46,25 @@ impl Slot {
             width: pic.width,
             height: pic.height,
         };
-        self.images.retain(|p| p[0].extent() == extent);
+        let chroma = if pic.cid.is_444 {
+            pic.width
+        } else {
+            pic.width.div_ceil(2)
+        };
+        self.images.retain(|p| {
+            p[0].extent() == extent
+                && p[1].extent().width == chroma
+                && p[0].bit_depth() == pic.cid.depth
+        });
         if let Some(planes) = self.images.iter().find(|p| Arc::strong_count(p) == 1) {
             return Ok(planes.clone());
         }
         let ctx = &self.gpu.commands.ctx;
-        let planes: Arc<[_]> = [pic.width, pic.width.div_ceil(2), pic.width.div_ceil(2)]
+        let planes: Arc<[_]> = [pic.width, chroma, chroma]
             .into_iter()
-            .map(|width| ProResPlane::new(ctx, width, pic.height, 10, &self.gpu.families))
+            .map(|width| {
+                ProResPlane::new(ctx, width, pic.height, pic.cid.depth, &self.gpu.families)
+            })
             .collect::<Result<Vec<_>>>()?
             .into();
         tracing::debug!(cached = self.images.len(), "allocating a DNx plane set");
@@ -69,8 +80,9 @@ impl Slot {
         let pic = Picture::parse(packet)?;
         let limit = self.gpu.commands.ctx.device_properties().limits;
         let packet_words = packet.len().div_ceil(4);
-        // Each macroblock owns eight 64-word blocks and one quantizer scale.
-        let scratch_words = 513 * (pic.mb_width * pic.mb_height) as usize;
+        // Each macroblock owns its 64-word blocks and one quantizer scale.
+        let blocks = if pic.cid.is_444 { 12 } else { 8 };
+        let scratch_words = (64 * blocks as usize + 1) * (pic.mb_width * pic.mb_height) as usize;
         if pic.width.max(pic.height) > limit.max_image_dimension2_d
             || pic.mb_width.max(pic.mb_height) > limit.max_compute_work_group_count[0]
             || pic.mb_height > limit.max_compute_work_group_count[1]
@@ -130,8 +142,17 @@ impl Slot {
                 &[],
                 &initial,
             );
-            self.gpu
-                .bind(&buffers, &planes, [pic.mb_width, pic.mb_height]);
+            self.gpu.bind(
+                &buffers,
+                &planes,
+                [
+                    pic.mb_width,
+                    pic.mb_height,
+                    blocks,
+                    pic.cid.depth,
+                    pic.cid.level_shift,
+                ],
+            );
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gpu.entropy);
             d.cmd_dispatch(cmd, pic.mb_height, 1, 1);
             // The reconstruction pass reads the tokens the row pass wrote.
@@ -147,7 +168,11 @@ impl Slot {
                 &[],
                 &[],
             );
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gpu.idct);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.gpu.idct[usize::from(pic.cid.is_444)],
+            );
             d.cmd_dispatch(cmd, pic.mb_width, pic.mb_height, 1);
             let visible = vk::MemoryBarrier::default()
                 .src_access_mask(access)

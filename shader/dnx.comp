@@ -40,20 +40,21 @@ void main() {
     for (uint k = 0; k < WEIGHTS; ++k) lut[k] = meta[k];
     pos = 8 * first;
     limit = 8 * end;
-    uint scales = 512 * pc.mbWidth * pc.mbHeight;
+    uint scales = 64 * pc.blocks * pc.mbWidth * pc.mbHeight;
+    uint indexBits = pc.depth == 8u ? 4u : 6u;
     // ST 2019-1: DC prediction restarts in every row at half range.
-    ivec3 dc = ivec3(1 << 12);
+    ivec3 dc = ivec3(1 << (pc.depth + 2));
     bool valid = true;
     uint mb = row * pc.mbWidth;
     for (uint x = 0; x < pc.mbWidth && valid; ++x, ++mb) {
         // An 11-bit quantizer scale, then the colour transform flag, which
-        // 4:2:2 does not use.
+        // only labels the planes and which the frame header already gave.
         scratch[scales + mb] = peek() >> 21;
         pos += 12;
-        for (uint n = 0; n < 8; ++n) {
-            // Blocks run Y Y Cb Cr for the upper half, then again for the lower.
-            uint slot = 64 * (8 * mb + n);
-            uint component = (n & 2u) == 0 ? 0 : 1 + (n & 1u);
+        for (uint n = 0; n < pc.blocks; ++n) {
+            // The blocks of the upper half, then those of the lower.
+            uint slot = 64 * (pc.blocks * mb + n);
+            uint component = componentOf(n);
             uint bits = peek();
             uint entry = lut[DC_TABLE + (bits >> 25)];
             uint length = entry & 15u, size = entry >> 4;
@@ -67,9 +68,9 @@ void main() {
             uint i = 0, tokens = 0;
             while (true) {
                 bits = peek();
-                // Codes over ten bits all start with 1111 11 and index the
-                // long table by their first sixteen bits.
-                entry = lut[bits >= 0xfc000000u ? AC_LONG + (bits >> 16) - 0xfc00u : bits >> 22];
+                // Codes over ten bits all start at or above the ten-bit
+                // prefix 1006 and index the long table by sixteen bits.
+                entry = lut[bits >= 0xfb800000u ? AC_LONG + (bits >> 16) - 0xfb80u : bits >> 22];
                 if ((entry & 0x80u) != 0) { pos += entry & 31u; break; }
                 uint level = (entry >> 8) & 0xffu, sign;
                 if ((entry & 0x400000u) != 0) {
@@ -83,8 +84,8 @@ void main() {
                     sign = (bits << length) >> 31;
                     ++length;
                     if ((entry & 0x20u) != 0) {
-                        level += ((bits << length) >> 26) << 7;
-                        length += 6;
+                        level += ((bits << length) >> (32 - indexBits)) << 7;
+                        length += indexBits;
                     }
                     if ((entry & 0x40u) != 0) {
                         // The window still holds the whole run code unless a

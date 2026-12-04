@@ -1,12 +1,15 @@
-//! Decode concatenated raw DNxHR HQX packets, or time them. To extract from MOV:
+//! Decode concatenated raw DNxHD or DNxHR packets, or time them. To extract from MOV:
 //! `ffmpeg -i clip.mov -map 0:v:0 -c:v copy -f data frames.dnx`.
 //!
-//! Usage: `decode_dnx frames.dnx out.yuv` writes little-endian u16 Y, Cb and Cr
-//! without padding, which `ffmpeg -c:v dnxhd -i clip.mov -f rawvideo` matches
-//! byte for byte.
+//! Usage: `decode_dnx frames.dnx out.yuv` writes Y, Cb and Cr without padding,
+//! as bytes at 8 bits and little-endian u16 at 10, which
+//! `ffmpeg -c:v dnxhd -i clip.mov -f rawvideo` matches byte for byte.
 //!
-//! `decode_dnx --bench gpu|cpu REPEATS [--threads N] frames.dnx` keeps the
-//! packets in memory and prints one JSON line. Each frame ends when its three
+//! `decode_dnx --bench gpu|cpu REPEATS [--threads N] [--streams N] frames.dnx`
+//! keeps the packets in memory and prints one JSON line. It takes 10-bit
+//! 4:2:2 clips. `--streams` decodes the clip that many times at once on one
+//! device, each stream on its own thread with its own decoder and textures,
+//! and reports every stream's frame times together. Each frame ends when its three
 //! planes are in consumer textures: `gpu` decodes with two frames in flight and
 //! copies the R32_UINT planes on the GPU, `cpu` decodes with FFmpeg slice
 //! threads and uploads R16_UINT planes from one mapped staging buffer. A frame
@@ -18,23 +21,17 @@
 use ash::vk;
 use pixelforge::{
     VideoContext, VideoContextBuilder,
-    decoder::dnx::{DnxDecoder, DnxFrame, MAX_FRAME_BYTES},
+    decoder::dnx::{DnxDecoder, DnxFrame, MAX_FRAME_BYTES, frame_size},
 };
 use std::{io::Write, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// HQX frames have one size per picture size: 28672/255 bytes per macroblock,
-/// rounded to 4096 (ST 2019-1 compression ID 1271).
+/// Frames of one profile and picture size all have the same length.
 fn split(mut data: &[u8]) -> Result<Vec<&[u8]>> {
     let mut packets = Vec::new();
     while !data.is_empty() {
-        if data.len() < 0x280 {
-            return Err("truncated frame header".into());
-        }
-        let field = |at| u64::from(u16::from_be_bytes([data[at], data[at + 1]]));
-        let macroblocks = field(0x18).div_ceil(16) * field(0x1a).div_ceil(16);
-        let size = ((macroblocks * 28672 / 255 + 2048) / 4096 * 4096) as usize;
+        let size = frame_size(data).ok_or("truncated frame header or unknown profile")?;
         if !(0x280..=MAX_FRAME_BYTES).contains(&size) {
             return Err("invalid frame size".into());
         }
@@ -73,7 +70,8 @@ const RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
 };
 
 impl Consumer {
-    /// `staging` asks for a mapped upload buffer holding all three planes.
+    /// `staging` asks for a mapped upload buffer holding all three planes,
+    /// with chroma at half width.
     fn new(
         ctx: &VideoContext,
         width: u32,
@@ -425,9 +423,13 @@ fn bench_gpu(
     packets: &[&[u8]],
     total: usize,
     size: (u32, u32),
+    start: &std::sync::Barrier,
 ) -> Result<Times> {
-    let consumer = Consumer::new(&ctx, size.0, size.1, vk::Format::R32_UINT, false)?;
-    let mut decoder = DnxDecoder::new(ctx)?;
+    let consumer = Consumer::new(&ctx, size.0, size.1, vk::Format::R32_UINT, false);
+    let decoder = DnxDecoder::new(ctx);
+    // A stream that failed to set up must still release the others.
+    start.wait();
+    let (consumer, mut decoder) = (consumer?, decoder?);
     let mut times = Times {
         frame: Vec::new(),
         decode: Vec::new(),
@@ -463,9 +465,12 @@ fn bench_cpu(
     total: usize,
     size: (u32, u32),
     threads: usize,
+    start: &std::sync::Barrier,
 ) -> Result<Times> {
     use ffmpeg::*;
-    let consumer = Consumer::new(&ctx, size.0, size.1, vk::Format::R16_UINT, true)?;
+    let consumer = Consumer::new(&ctx, size.0, size.1, vk::Format::R16_UINT, true);
+    start.wait();
+    let consumer = consumer?;
     let mut times = Times {
         frame: Vec::new(),
         decode: Vec::new(),
@@ -553,6 +558,13 @@ fn main() -> Result<()> {
     } else {
         std::thread::available_parallelism()?.get()
     };
+    let streams = if args.next_if(|a| a == "--streams").is_some() {
+        let streams: std::num::NonZeroUsize =
+            args.next().ok_or("expected stream count")?.parse()?;
+        streams.get()
+    } else {
+        1
+    };
     let data = std::fs::read(args.next().ok_or("usage: decode_dnx frames.dnx out.yuv")?)?;
     let packets = split(&data)?;
     let size = (
@@ -571,9 +583,15 @@ fn main() -> Result<()> {
             let mut frame = decoder
                 .decode(packet)
                 .map_err(|e| format!("frame {index}: {e}"))?;
+            let eight = frame.bit_depth() == 8;
             for plane in decoder.download(&mut frame)? {
-                let bytes: Vec<_> = plane.into_iter().map(u16::to_le_bytes).collect();
-                out.write_all(bytes.as_flattened())?;
+                if eight {
+                    let bytes: Vec<_> = plane.into_iter().map(|code| code as u8).collect();
+                    out.write_all(&bytes)?;
+                } else {
+                    let bytes: Vec<_> = plane.into_iter().map(u16::to_le_bytes).collect();
+                    out.write_all(bytes.as_flattened())?;
+                }
             }
         }
         out.flush()?;
@@ -583,15 +601,50 @@ fn main() -> Result<()> {
         .len()
         .checked_mul(repeats)
         .ok_or("too many frames")?;
+    // The textures and the CPU upload are laid out for 10-bit 4:2:2.
+    if data[0x21] >> 5 != 2 || data[0x2c] & 0x40 != 0 {
+        return Err("--bench takes 10-bit 4:2:2 clips".into());
+    }
+    if !matches!(side.as_str(), "gpu" | "cpu") || (side == "cpu" && !cfg!(feature = "ffmpeg")) {
+        return Err("unknown side, or built without the ffmpeg feature".into());
+    }
+    // Every stream is ready before any of them starts its clock.
+    let start = std::sync::Barrier::new(streams);
     let wall = Instant::now();
-    let times = match side.as_str() {
-        "gpu" => bench_gpu(ctx, &packets, total, size)?,
-        #[cfg(feature = "ffmpeg")]
-        "cpu" => bench_cpu(ctx, &packets, total, size, threads)?,
-        _ => return Err("unknown side, or built without the ffmpeg feature".into()),
+    let runs: Vec<std::result::Result<Times, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..streams)
+            .map(|_| {
+                let (ctx, packets, start, side) = (ctx.clone(), &packets, &start, side.as_str());
+                scope.spawn(move || {
+                    let run = match side {
+                        "gpu" => bench_gpu(ctx, packets, total, size, start),
+                        #[cfg(feature = "ffmpeg")]
+                        _ => bench_cpu(ctx, packets, total, size, threads, start),
+                        #[cfg(not(feature = "ffmpeg"))]
+                        _ => unreachable!("checked above"),
+                    };
+                    run.map_err(|error| error.to_string())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("stream thread"))
+            .collect()
+    });
+    let mut times = Times {
+        frame: Vec::new(),
+        decode: Vec::new(),
+        transfer: Vec::new(),
     };
+    for run in runs {
+        let run = run?;
+        times.frame.extend(run.frame);
+        times.decode.extend(run.decode);
+        times.transfer.extend(run.transfer);
+    }
     println!(
-        "{{\"side\":\"{side}\",\"width\":{},\"height\":{},\"frames\":{total},\"threads\":{threads},\"wall_ms\":{:.3},{},{},{}}}",
+        "{{\"side\":\"{side}\",\"width\":{},\"height\":{},\"frames\":{total},\"streams\":{streams},\"threads\":{threads},\"wall_ms\":{:.3},{},{},{}}}",
         size.0,
         size.1,
         wall.elapsed().as_secs_f64() * 1e3,

@@ -6,6 +6,7 @@
 #   GPU_BIN  decode_dnx built without features
 #   CPU_BIN  decode_dnx built with `--features ffmpeg`
 #   RUNS (5) runs per side per clip, REPEATS (5) passes over the packets per run
+#   STREAMS (1) copies of the clip decoded at once in each run
 #   GATE_SECONDS (900) how long to wait for an idle machine before each run
 #
 # A run starts once three samples two seconds apart show the GPU at most 5%
@@ -65,7 +66,7 @@ for clip in "$@"; do
             snapshot "$tag.before.txt"
             bin=$gpu
             [ $side = cpu ] && bin=$cpu
-            "$bin" --bench $side "${REPEATS:-5}" "$clip" >"$tag.json" 2>"$tag.stderr"
+            "$bin" --bench $side "${REPEATS:-5}" --streams "${STREAMS:-1}" "$clip" >"$tag.json" 2>"$tag.stderr"
             echo "exit $?" >>"$tag.gate"
             snapshot "$tag.after.txt"
             echo "$tag: $(tr '\n' ' ' <"$tag.gate")"
