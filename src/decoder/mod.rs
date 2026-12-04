@@ -248,6 +248,7 @@ pub struct DecodedFrame {
     pub(crate) is_keyframe: bool,
     pub(crate) sampleable: bool,
     pub(crate) plane_views: bool,
+    pub(crate) vp9_color: Option<Vp9Color>,
     /// Keeps this frame's storage reserved; releases it on drop. `None` for a
     /// frame that borrows the decoder's DPB image (see the validity rules).
     // Held purely for its `Drop`, which is what returns the storage.
@@ -358,6 +359,12 @@ impl DecodedFrame {
     /// coded video sequence (H.264 IDR, H.265 IRAP, AV1 key frame).
     pub fn is_keyframe(&self) -> bool {
         self.is_keyframe
+    }
+
+    /// The picture's own colour labels: `Some` for VP9, whose frames each
+    /// carry or inherit them, and `None` for the other codecs.
+    pub fn vp9_color(&self) -> Option<Vp9Color> {
+        self.vp9_color
     }
 
     /// Whether [`image`](Self::image) was created with `SAMPLED` usage, so a
@@ -734,4 +741,4 @@ impl Future for NextFrame<'_> {
 
 pub mod prores;
 
-pub use vp9::{Vp9ChunkInfo, vp9_chunk_info};
+pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};

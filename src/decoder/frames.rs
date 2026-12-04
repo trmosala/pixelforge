@@ -44,6 +44,8 @@ pub(crate) struct DecodedPicture {
     pub is_keyframe: bool,
     /// The picture is in its slot's film grain output image, not in the slot.
     pub film_grain: bool,
+    /// The picture's own colour labels, which only VP9 has per frame.
+    pub vp9_color: Option<crate::decoder::Vp9Color>,
 }
 
 /// DPB slots reserved by frames the caller is still holding.
@@ -275,6 +277,7 @@ struct ReorderEntry {
     coded_height: u32,
     chroma_format: ChromaFormat,
     bit_depth: BitDepth,
+    vp9_color: Option<crate::decoder::Vp9Color>,
 }
 
 /// Reorders decoded pictures from decode order into display order.
@@ -351,6 +354,7 @@ impl ReorderBuffer {
             coded_height: picture.coded_height,
             chroma_format: picture.chroma_format,
             bit_depth: picture.bit_depth,
+            vp9_color: picture.vp9_color,
         });
 
         while self.buffered.len() > reorder_depth {
@@ -468,6 +472,7 @@ impl ReorderBuffer {
             is_keyframe: entry.is_keyframe,
             sampleable: entry.sampleable,
             plane_views: entry.plane_views,
+            vp9_color: entry.vp9_color,
             generation: entry.generation,
             pin: Some(pin),
         }

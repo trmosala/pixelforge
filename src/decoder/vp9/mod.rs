@@ -26,6 +26,19 @@ mod stream_tests;
 
 pub(crate) use session::Vp9Decoder;
 
+/// The colour labels of a VP9 picture: those of the frame that coded it, which
+/// a `show_existing_frame` shows unchanged. They are per frame: a key frame may
+/// change them, and an intra-only frame of profile 0 is BT.601 in studio
+/// range whatever the key frame said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vp9Color {
+    /// `color_space`: 0 unknown, 1 BT.601, 2 BT.709, 3 SMPTE 170M, 4 SMPTE
+    /// 240M, 5 BT.2020, 6 reserved, 7 sRGB.
+    pub color_space: u8,
+    /// `color_range`: full range when set, studio range otherwise.
+    pub full_range: bool,
+}
+
 /// What a chunk of VP9 holds, read from the superframe index and the first
 /// bits of each frame without decoding anything.
 ///

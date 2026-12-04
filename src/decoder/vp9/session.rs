@@ -255,7 +255,7 @@ impl Vp9Decoder {
             if shown.key_frame {
                 self.shown_since_key = 0;
             }
-            let picture = self.common.decoded_picture(
+            let mut picture = self.common.decoded_picture(
                 slot,
                 shown.width,
                 shown.height,
@@ -263,6 +263,7 @@ impl Vp9Decoder {
                 self.shown_since_key,
                 shown.key_frame,
             );
+            picture.vp9_color = Some(labels(&shown.color));
             self.shown_since_key += 1;
             return Ok(Decoded::Shown(picture));
         }
@@ -288,7 +289,7 @@ impl Vp9Decoder {
         if shown_key {
             self.shown_since_key = 0;
         }
-        let picture = self.common.decoded_picture(
+        let mut picture = self.common.decoded_picture(
             slot,
             header.width,
             header.height,
@@ -296,6 +297,7 @@ impl Vp9Decoder {
             self.shown_since_key,
             shown_key,
         );
+        picture.vp9_color = Some(labels(&header.color));
         self.parser.commit(slot);
         if !header.show_frame {
             return Ok(Decoded::Hidden);
@@ -378,6 +380,13 @@ impl Vp9Decoder {
             setup_std: (),
         });
         self.common.record_coding(record);
+    }
+}
+
+fn labels(color: &super::header::ColorConfig) -> crate::decoder::Vp9Color {
+    crate::decoder::Vp9Color {
+        color_space: color.color_space,
+        full_range: color.color_range,
     }
 }
 

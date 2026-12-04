@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decode VP9 profile 0 (8-bit 4:2:0) through `VK_KHR_video_decode_vp9`, from whole container chunks: `Codec::VP9`, decode only. Superframes, hidden frames, `show_existing_frame` and intra-only frames are handled. Profiles 1 to 3 and a frame whose size differs from its references return `Unsupported`. Checked against ffmpeg on an RTX 4080 SUPER (NVIDIA 620.73.04).
 - Add `vp9_chunk_info`, which reports how many frames a VP9 chunk holds and shows without decoding it.
 - Add `DeviceFeatures::video_decode_vp9`: a caller-created device that decodes VP9 enables `videoDecodeVP9`.
+- Add `DecodedFrame::vp9_color`: the colour space and range of the frame that coded a VP9 picture, also when a `show_existing_frame` shows it.
 
 ### Changed
 

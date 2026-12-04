@@ -807,6 +807,7 @@ impl DecoderCommon {
             display_order,
             is_keyframe,
             film_grain: false,
+            vp9_color: None,
         }
     }
 

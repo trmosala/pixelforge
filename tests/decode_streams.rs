@@ -64,14 +64,48 @@ fn check(codec: Codec, name: &str, pix_fmt: &str) -> Result<(), Box<dyn std::err
     let stream = std::fs::read(&input)?;
     let mut frames = 0u64;
     let decoded = if codec == Codec::VP9 {
+        // ffmpeg's labels for every frame it shows, a frame shown again from
+        // a reference slot included.
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args(["frame=color_space,color_range", "-of", "csv=p=0"])
+            .arg(&input)
+            .output()?;
+        assert!(probe.status.success(), "ffprobe failed on {name}");
+        let labels: Vec<_> = String::from_utf8(probe.stdout)?
+            .lines()
+            .map(|line| {
+                let (range, space) = line.split_once(',').expect("two labels");
+                let color_space = match space {
+                    "unknown" => 0,
+                    "bt470bg" => 1,
+                    "bt709" => 2,
+                    "smpte170m" => 3,
+                    "smpte240m" => 4,
+                    "bt2020nc" => 5,
+                    other => panic!("{name}: colour space {other}"),
+                };
+                pixelforge::decoder::Vp9Color {
+                    color_space,
+                    full_range: range == "pc",
+                }
+            })
+            .collect();
         // VP9 has no byte stream: the IVF chunks are fed as they are, and
         // each must show exactly one frame, stamped with its chunk's index.
         let mut decoder = Decoder::new(context, DecodeConfig::new(codec))?;
-        decode_chunks(&mut decoder, &ivf_chunks(&stream), |frame| {
+        let decoded = decode_chunks(&mut decoder, &ivf_chunks(&stream), |frame| {
             assert_eq!(frame.pts(), frames, "{name}: frame from the wrong chunk");
+            assert_eq!(
+                frame.vp9_color(),
+                Some(labels[frames as usize]),
+                "{name}: colour labels of frame {frames}"
+            );
             frames += 1;
             write_nv12(&frame, &mut readback, &mut output)
-        })
+        });
+        assert_eq!(frames as usize, labels.len(), "{name}: frames shown");
+        decoded
     } else {
         let mut decoder = Decoder::new(context, DecodeConfig::new(codec).with_byte_stream())?;
         decode_stream(&mut decoder, &stream, |frame| {
