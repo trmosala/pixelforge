@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Decode H.265 Range Extensions 4:4:4 at 8 and 10 bits, where the device has the profile. Checked against ffmpeg on an RTX 4080 SUPER (NVIDIA 620.73.04).
+
 ### Changed
 
 - **Breaking:** Add `PixelForgeError::Unsupported`, for a valid stream that uses something the decoder does not implement. H.265 streams with an unsupported chroma format, bit depth or extension return it instead of `InvalidInput`.

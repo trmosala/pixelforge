@@ -1,5 +1,12 @@
-//! Decode third-party streams and compare against ffmpeg's software decoder,
-//! which must match byte for byte.
+//! Decode third-party streams and compare against ffmpeg's software decoder.
+//! Every sample must match. Eight-bit output matches byte for byte. Formats
+//! above 8 bits keep each sample in the high bits of a 16-bit word, and the
+//! bits below it are padding whose value Vulkan does not define, so only the
+//! sample bits are compared.
+//!
+//! The `rext*` streams are 176x144 testsrc2 clips of 30 frames from libx265
+//! 4.1: `-crf 30 -x265-params keyint=12:min-keyint=12:scenecut=0:bframes=2`
+//! with `-pix_fmt yuv444p`, `yuv444p10le` and `yuv422p10le`.
 //!
 //! The streams are the fixtures in `tests/data`; how each was made is in the
 //! parser tests that use them. Each is fed as a byte stream that the decoder
@@ -74,12 +81,58 @@ fn check(codec: Codec, name: &str, pix_fmt: &str) -> Result<(), Box<dyn std::err
     decoded?;
     drop(output);
 
-    assert!(
-        std::fs::read(&reference_path)? == std::fs::read(&output_path)?,
-        "{name}: decoded frames differ from ffmpeg (see {})",
-        output_path.display()
+    let depth = match pix_fmt {
+        "nv12" | "nv24" => 8,
+        "p010le" | "p410le" => 10,
+        other => panic!("{name}: no sample depth known for {other}"),
+    };
+    assert_same_samples(
+        name,
+        &std::fs::read(&reference_path)?,
+        &std::fs::read(&output_path)?,
+        depth,
     );
     Ok(())
+}
+
+/// Compare decoded frames with ffmpeg's, sample by sample.
+///
+/// Above 8 bits both files hold little-endian 16-bit words with the sample in
+/// the high `depth` bits. ffmpeg writes zero below it; a decoder may leave
+/// anything there. Shifting both words right leaves the ffmpeg sample as it
+/// was and drops only the decoder's padding.
+fn assert_same_samples(name: &str, reference: &[u8], decoded: &[u8], depth: u32) {
+    assert_eq!(
+        reference.len(),
+        decoded.len(),
+        "{name}: decoded size differs from ffmpeg"
+    );
+    if depth == 8 {
+        if let Some(at) = reference.iter().zip(decoded).position(|(r, d)| r != d) {
+            panic!("{name}: sample {at} differs from ffmpeg");
+        }
+        return;
+    }
+    let shift = 16 - depth;
+    let word = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]);
+    let mut padded = 0usize;
+    for (at, (r, d)) in reference
+        .chunks_exact(2)
+        .zip(decoded.chunks_exact(2))
+        .enumerate()
+    {
+        let (r, d) = (word(r), word(d));
+        assert_eq!(
+            r >> shift,
+            d >> shift,
+            "{name}: sample {at} differs from ffmpeg"
+        );
+        padded += usize::from(d & ((1 << shift) - 1) != 0);
+    }
+    println!(
+        "{name}: {} samples equal, {padded} with nonzero padding bits",
+        reference.len() / 2
+    );
 }
 
 /// The streams that use film grain, which a device need not support.
@@ -114,6 +167,8 @@ stream_tests! {
     h265_scaling: Codec::H265, "scaling.265", "nv12";
     h265_slices: Codec::H265, "slices.265", "nv12";
     h265_temporal: Codec::H265, "temporal.265", "nv12";
+    h265_rext444: Codec::H265, "rext444.265", "nv24";
+    h265_rext444_10: Codec::H265, "rext444_10.265", "p410le";
     av1_altref: Codec::AV1, "av1/aom_altref.obu", "nv12";
     av1_tiles: Codec::AV1, "av1/aom_tiles.obu", "nv12";
     av1_tilegroups: Codec::AV1, "av1/aom_tilegroups.obu", "nv12";
@@ -124,6 +179,33 @@ stream_tests! {
     av1_grain: Codec::AV1, "av1/aom_grain.obu", "nv12";
     av1_svt_grain: Codec::AV1, "av1/svt_grain.obu", "nv12";
     av1_svt_hier: Codec::AV1, "av1/svt_hier.obu", "nv12";
+}
+
+/// 4:2:2 has no picture format here, and few devices have the profile. Either
+/// way the stream is refused as something this device cannot decode, which a
+/// caller may answer with another decoder. It is not an invalid stream.
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn h265_422_is_refused_as_unsupported_by_the_device() -> Result<(), Box<dyn std::error::Error>> {
+    common::init_logging();
+    let context = VideoContextBuilder::new()
+        .app_name("pixelforge-decode-422")
+        .require_decode(Codec::H265)
+        .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
+        .build()?;
+    let mut decoder = Decoder::new(context, DecodeConfig::new(Codec::H265).with_byte_stream())?;
+    let stream = std::fs::read("tests/data/rext422_10.265")?;
+    let error =
+        decode_stream(&mut decoder, &stream, |_| Ok(())).expect_err("a 4:2:2 stream was decoded");
+    assert!(
+        matches!(
+            error.downcast_ref::<pixelforge::PixelForgeError>(),
+            Some(pixelforge::PixelForgeError::NoSuitableDevice(_))
+        ),
+        "{error}"
+    );
+    println!("4:2:2 refused: {error}");
+    Ok(())
 }
 
 /// Split an H.264 byte stream with one slice per picture into access units.
