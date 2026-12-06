@@ -724,6 +724,20 @@ impl QueueLocks {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Every lock, always in the same order.
+    fn lock_all(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.locks
+            .iter()
+            .map(|(_, mutex)| mutex)
+            .chain([&self.other])
+            .map(|mutex| {
+                mutex
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .collect()
+    }
 }
 
 /// Inner struct holding the actual Vulkan resources.
@@ -826,6 +840,22 @@ impl VideoContext {
     /// each distinct queue once; calling a context submit while locked deadlocks.
     pub fn lock_queue(&self, queue: vk::Queue) -> std::sync::MutexGuard<'_, ()> {
         self.inner.queue_locks.lock(queue)
+    }
+
+    /// Exclude every context submission while the host submits, on a queue of
+    /// its own, work that waits on a [`TimelinePoint`](crate::sync::TimelinePoint)
+    /// from this context, such as a decoded frame's `ready` point.
+    ///
+    /// Vulkan lets two threads submit work that uses one semaphore at once.
+    /// NVIDIA's 620.73.04 driver does not survive it: with a decoder
+    /// submitting on its own thread, a consumer's submission that waits on
+    /// the decoder's timeline loses the device (Xid 13, 31 or 32) or stalls
+    /// both queues, in about one run in forty of three 1080p AV1 streams.
+    /// Hold the guard for the submit call only, not for the work's
+    /// completion; calling a context submit while it is held deadlocks.
+    #[must_use]
+    pub fn lock_submissions(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.inner.queue_locks.lock_all()
     }
 
     /// `vkQueueSubmit` on one of this context's queues, under the queue's lock.

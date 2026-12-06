@@ -61,7 +61,8 @@ pub struct ProResFrame {
 }
 
 impl ProResFrame {
-    /// Wait on this point at the first consuming stage when using another queue.
+    /// Wait on this point at the first consuming stage when using another queue,
+    /// submitting under [`VideoContext::lock_submissions`](crate::vulkan::VideoContext::lock_submissions).
     /// Readback updates the point after restoring the plane layouts.
     pub fn ready(&self) -> TimelinePoint {
         self.ready

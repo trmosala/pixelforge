@@ -293,8 +293,11 @@ impl DecodedFrame {
     /// the point is already reached. A consumer on another queue still waits
     /// on it in the submission that first reads the image: a semaphore wait is
     /// what makes the decoder's writes visible to that queue, and it costs no
-    /// submission on the decoder's own. The point outlives the decoder and
-    /// stays valid for as long as the context does.
+    /// submission on the decoder's own. That submission is made under
+    /// [`VideoContext::lock_submissions`](crate::vulkan::VideoContext::lock_submissions),
+    /// since the decoder may be submitting on the same semaphore from its own
+    /// thread. The point outlives the decoder and stays valid for as long as
+    /// the context does.
     pub fn ready(&self) -> crate::sync::TimelinePoint {
         self.ready
     }
