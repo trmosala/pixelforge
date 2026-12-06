@@ -28,10 +28,14 @@ impl DecoderCommon {
     /// created with concurrent sharing between the two families so no ownership
     /// transfer is needed.
     ///
-    /// The source's layout is restored afterward so a DPB image stays usable as
-    /// a reference. The destination is left in `TRANSFER_DST_OPTIMAL`, which is
-    /// what the frame reports as its layout, so a consumer knows to transition
-    /// it before reading.
+    /// A source in `GENERAL` is copied where it is. With unified image layouts
+    /// the slot may also be in a frame the caller holds, when a picture is shown
+    /// again past the pin budget, and that caller reads it in `GENERAL` on a
+    /// queue of its own, so nothing here may transition it. Any other source
+    /// layout is restored afterward so a DPB image stays usable as a reference.
+    /// The destination is left in `TRANSFER_DST_OPTIMAL`, which is what the
+    /// frame reports as its layout, so a consumer knows to transition it before
+    /// reading.
     pub fn record_picture_copy(&self, frame: &DecodedPicture, dst_image: vk::Image) -> Result<()> {
         // A picture that decoded something has waited for its slot already
         // (`begin_decode_commands`). One that decoded nothing, such as an AV1
@@ -70,16 +74,13 @@ impl DecoderCommon {
                 .map_err(PixelForgeError::vk("vkBeginCommandBuffer"))?;
         }
 
+        let in_place = frame.layout == vk::ImageLayout::GENERAL;
+        let source_layout = if in_place {
+            frame.layout
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
         let to_transfer = [
-            vk::ImageMemoryBarrier2 {
-                src_stage_mask: vk::PipelineStageFlags2::COPY,
-                src_access_mask: vk::AccessFlags2::NONE,
-                dst_stage_mask: vk::PipelineStageFlags2::COPY,
-                dst_access_mask: vk::AccessFlags2::TRANSFER_READ,
-                old_layout: frame.layout,
-                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                ..range(frame.image, base_layer)
-            },
             vk::ImageMemoryBarrier2 {
                 src_stage_mask: vk::PipelineStageFlags2::COPY,
                 src_access_mask: vk::AccessFlags2::NONE,
@@ -89,8 +90,18 @@ impl DecoderCommon {
                 new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 ..range(dst_image, 0)
             },
+            vk::ImageMemoryBarrier2 {
+                src_stage_mask: vk::PipelineStageFlags2::COPY,
+                src_access_mask: vk::AccessFlags2::NONE,
+                dst_stage_mask: vk::PipelineStageFlags2::COPY,
+                dst_access_mask: vk::AccessFlags2::TRANSFER_READ,
+                old_layout: frame.layout,
+                new_layout: source_layout,
+                ..range(frame.image, base_layer)
+            },
         ];
-        let dep = vk::DependencyInfo::default().image_memory_barriers(&to_transfer);
+        let to_transfer = &to_transfer[..if in_place { 1 } else { 2 }];
+        let dep = vk::DependencyInfo::default().image_memory_barriers(to_transfer);
         unsafe { sync2.cmd_pipeline_barrier2(command_buffer, &dep) };
 
         let plane = |aspect: vk::ImageAspectFlags| vk::ImageSubresourceLayers {
@@ -131,14 +142,14 @@ impl DecoderCommon {
             device.cmd_copy_image(
                 command_buffer,
                 frame.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                source_layout,
                 dst_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &regions,
             )
         };
 
-        // Restore the source layout so a DPB image stays a valid reference.
+        // Restore a transitioned source so a DPB image stays a valid reference.
         let restore = [vk::ImageMemoryBarrier2 {
             src_stage_mask: vk::PipelineStageFlags2::COPY,
             src_access_mask: vk::AccessFlags2::TRANSFER_READ,
@@ -148,8 +159,10 @@ impl DecoderCommon {
             new_layout: frame.layout,
             ..range(frame.image, base_layer)
         }];
-        let dep = vk::DependencyInfo::default().image_memory_barriers(&restore);
-        unsafe { sync2.cmd_pipeline_barrier2(command_buffer, &dep) };
+        if !in_place {
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&restore);
+            unsafe { sync2.cmd_pipeline_barrier2(command_buffer, &dep) };
+        }
 
         Ok(())
     }
