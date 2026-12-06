@@ -757,7 +757,9 @@ impl Future for NextFrame<'_> {
     }
 }
 
+mod describe;
 pub mod dnx;
 pub mod prores;
 
+pub use describe::{StreamDescription, describe_stream};
 pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};
