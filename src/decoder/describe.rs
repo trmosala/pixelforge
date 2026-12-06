@@ -5,7 +5,7 @@
 //! labels before anything is decoded. The parsers that feed the decoders read
 //! all of it already.
 
-use super::{av1, h264, h265, vp9};
+use super::{av1, bitreader::BitReader, h264, h265, vp9};
 use crate::encoder::Codec;
 use crate::error::{PixelForgeError, Result};
 
@@ -102,16 +102,73 @@ fn chroma_shift(chroma_format_idc: u8) -> Option<(u8, u8)> {
 /// unit that carries its sequence parameter set (H.264, H.265), a temporal
 /// unit that carries a sequence header (AV1), or a key frame (VP9).
 ///
-/// The first sequence parameter set or sequence header found is the one
-/// described. Fails with [`InvalidInput`](PixelForgeError::InvalidInput) when
-/// the data holds none, or holds one that does not parse.
+/// For H.264 and H.265 the sequence parameter set described is the one the
+/// first picture uses: the data's parameter sets are taken in order, a later
+/// one replacing an earlier one with its ID, up to the first slice, whose
+/// picture parameter set names it. Data without a slice, such as the parameter
+/// sets of a configuration record alone, is described by its first sequence
+/// parameter set. For AV1 it is the first sequence header.
+///
+/// Fails with [`InvalidInput`](PixelForgeError::InvalidInput) when the data
+/// holds no such header, holds one that does not parse or whose sizes are out
+/// of range, or has a first slice that names a parameter set it does not hold.
 pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
     match codec {
         Codec::H264 => {
-            let nal = h264::parser::iter_nal_units(data)
-                .find(|nal| nal.nal_type == h264::parser::NalType::Sps)
-                .ok_or_else(|| invalid("no H.264 sequence parameter set"))?;
-            let sps = h264::parser::parse_sps(nal.payload())?;
+            use h264::parser::NalType;
+            let (mut sets, mut pictures) = (Vec::<h264::parser::Sps>::new(), Vec::new());
+            let mut active = None;
+            for nal in h264::parser::iter_nal_units(data) {
+                let mut r = BitReader::new(nal.payload());
+                match nal.nal_type {
+                    NalType::Sps => {
+                        let sps = h264::parser::parse_sps(nal.payload())?;
+                        sets.retain(|other| other.sps_id != sps.sps_id);
+                        sets.push(sps);
+                    }
+                    NalType::Pps => {
+                        let ids = (r.ue()?, r.ue()?);
+                        pictures.retain(|&(id, _)| id != ids.0);
+                        pictures.push(ids);
+                    }
+                    kind if kind.is_slice() => {
+                        // first_mb_in_slice and slice_type come first.
+                        let (_, _, id) = (r.ue()?, r.ue()?, r.ue()?);
+                        active = Some(
+                            pictures
+                                .iter()
+                                .find(|&&(picture, _)| picture == id)
+                                .and_then(|&(_, sequence)| {
+                                    sets.iter().position(|sps| u32::from(sps.sps_id) == sequence)
+                                })
+                                .ok_or_else(|| invalid("the first H.264 slice names a parameter set the data lacks"))?,
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if sets.is_empty() {
+                return Err(invalid("no H.264 sequence parameter set"));
+            }
+            let sps = sets.swap_remove(active.unwrap_or(0));
+            // Sizes a level allows, so that no arithmetic on them overflows.
+            if sps.pic_width_in_mbs_minus1 >= 1 << 12
+                || sps.pic_height_in_map_units_minus1 >= 1 << 12
+                || sps.bit_depth_luma_minus8 > 6
+                || [
+                    sps.frame_crop_left_offset,
+                    sps.frame_crop_right_offset,
+                    sps.frame_crop_top_offset,
+                    sps.frame_crop_bottom_offset,
+                ]
+                .iter()
+                .any(|&offset| offset >= 1 << 16)
+            {
+                return Err(invalid(
+                    "H.264 picture size, cropping or depth out of range",
+                ));
+            }
             let (width, height) = sps.display_dimensions();
             Ok(StreamDescription {
                 profile: sps.profile_idc,
@@ -141,10 +198,49 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
             })
         }
         Codec::H265 => {
-            let nal = h265::parser::iter_nal_units(data)
-                .find(|nal| nal.nal_type() == h265::parser::NalType::Sps)
-                .ok_or_else(|| invalid("no H.265 sequence parameter set"))?;
-            let sps = h265::sps::parse_sps(nal.payload())?;
+            use h265::parser::{NalType, Reader};
+            let (mut sets, mut pictures) = (Vec::<h265::sps::Sps>::new(), Vec::new());
+            let mut active = None;
+            for nal in h265::parser::iter_nal_units(data) {
+                let mut r = Reader::new(nal.payload());
+                match nal.nal_type() {
+                    NalType::Sps => {
+                        let sps = h265::sps::parse_sps(nal.payload())?;
+                        sets.retain(|other| {
+                            other.sps_seq_parameter_set_id != sps.sps_seq_parameter_set_id
+                        });
+                        sets.push(sps);
+                    }
+                    NalType::Pps => {
+                        let ids = (r.ue()?, r.ue()?);
+                        pictures.retain(|&(id, _)| id != ids.0);
+                        pictures.push(ids);
+                    }
+                    kind if kind.is_vcl() => {
+                        // first_slice_segment_in_pic_flag, then
+                        // no_output_of_prior_pics_flag of an IRAP picture.
+                        r.skip(1 + u32::from(kind.is_irap()))?;
+                        let id = r.ue()?;
+                        active = Some(
+                            pictures
+                                .iter()
+                                .find(|&&(picture, _)| picture == id)
+                                .and_then(|&(_, sequence)| {
+                                    sets.iter().position(|sps| {
+                                        u32::from(sps.sps_seq_parameter_set_id) == sequence
+                                    })
+                                })
+                                .ok_or_else(|| invalid("the first H.265 slice names a parameter set the data lacks"))?,
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if sets.is_empty() {
+                return Err(invalid("no H.265 sequence parameter set"));
+            }
+            let sps = sets.swap_remove(active.unwrap_or(0));
             let shift = chroma_shift(sps.chroma_format_idc);
             // Conformance window offsets count chroma samples.
             let (unit_x, unit_y) = shift.map_or((1, 1), |(x, y)| (1 << x, 1 << y));
@@ -168,7 +264,7 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                     sps.conf_win_bottom_offset,
                 ),
                 chroma_shift: shift,
-                bit_depth: sps.bit_depth_luma_minus8 + 8,
+                bit_depth: sps.bit_depth_luma_minus8.saturating_add(8),
                 colour: vui
                     .filter(|vui| vui.colour_description_present_flag)
                     .map(|vui| {
@@ -410,6 +506,41 @@ mod tests {
         assert_eq!(vp9.colour, None);
         let av1 = describe_stream(Codec::AV1, stream!("av1/aom_10bit.obu")).unwrap();
         assert_eq!((av1.colour, av1.full_range), (None, Some(false)));
+    }
+
+    #[test]
+    fn the_first_picture_names_the_parameter_set_described() {
+        // The High set of another stream, then a whole Baseline stream whose own set has
+        // the same ID and replaces it before the first slice.
+        let high = h264::parser::iter_nal_units(stream!("bframes.264"))
+            .find(|nal| nal.nal_type == h264::parser::NalType::Sps)
+            .unwrap();
+        let both = [&[0, 0, 0, 1][..], high.data, stream!("base.264")].concat();
+        assert_eq!(describe_stream(Codec::H264, &both).unwrap().profile, 66);
+        // Parameter sets alone are described by the first.
+        let alone = [&[0, 0, 0, 1][..], high.data].concat();
+        assert_eq!(describe_stream(Codec::H264, &alone).unwrap().profile, 100);
+        // A slice whose picture parameter set is not there describes nothing.
+        let slice = h264::parser::iter_nal_units(stream!("base.264"))
+            .find(|nal| nal.nal_type.is_slice())
+            .unwrap();
+        let orphan = [&[0, 0, 0, 1][..], high.data, &[0, 0, 0, 1], slice.data].concat();
+        assert!(describe_stream(Codec::H264, &orphan).is_err());
+        let h265 = stream!("main10.265");
+        assert_eq!(describe_stream(Codec::H265, h265).unwrap().profile, 2);
+    }
+
+    #[test]
+    fn sizes_out_of_range_are_refused() {
+        // Baseline at level 3: sps_id 0, log2_max_frame_num 4, POC type 2, one reference
+        // frame, then a width of 2^20 macroblocks, a height of one, frames only, no
+        // cropping and no VUI. As ue codes: 1, 1, 011, 010, a zero flag, 20 zeros with a
+        // one and 20 zeros, 1, then flags 1, 1, 0, 0 and the stop bit.
+        let sps = [0, 0, 0, 1, 0x67, 66, 0, 30, 0xda, 0, 0, 0x04, 0, 0, 0x39];
+        match describe_stream(Codec::H264, &sps) {
+            Err(PixelForgeError::InvalidInput(why)) => assert!(why.contains("out of range")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
