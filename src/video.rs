@@ -771,14 +771,6 @@ impl TimelineChain {
         self.last = self.next;
         self.next += 1;
     }
-
-    /// # Safety
-    ///
-    /// Every submission that waits on or signals this semaphore must have
-    /// completed.
-    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
-        unsafe { device.destroy_semaphore(self.semaphore, None) };
-    }
 }
 
 /// Cross-thread per-slot readiness for a pipelined encode or decode.

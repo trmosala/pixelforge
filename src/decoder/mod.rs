@@ -241,6 +241,7 @@ pub struct DecodedFrame {
     pub(crate) chroma_format: ChromaFormat,
     pub(crate) bit_depth: BitDepth,
     pub(crate) generation: u64,
+    pub(crate) ready: crate::sync::TimelinePoint,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) coded_width: u32,
@@ -284,6 +285,18 @@ impl DecodedFrame {
     /// Current layout of `image`.
     pub fn layout(&self) -> vk::ImageLayout {
         self.layout
+    }
+
+    /// The point this picture's pixels are complete at.
+    ///
+    /// The decoder hands a frame over only after its GPU work has finished, so
+    /// the point is already reached. A consumer on another queue still waits
+    /// on it in the submission that first reads the image: a semaphore wait is
+    /// what makes the decoder's writes visible to that queue, and it costs no
+    /// submission on the decoder's own. The point outlives the decoder and
+    /// stays valid for as long as the context does.
+    pub fn ready(&self) -> crate::sync::TimelinePoint {
+        self.ready
     }
 
     /// Array layer within `image` holding this picture. Always 0 for a

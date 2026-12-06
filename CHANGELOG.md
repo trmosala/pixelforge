@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `DeviceFeatures::video_decode_vp9`: a caller-created device that decodes VP9 enables `videoDecodeVP9`.
 - Add `DecodedFrame::vp9_color`: the colour space and range of the frame that coded a VP9 picture, also when a `show_existing_frame` shows it.
 - Decode progressive DNxHD and DNxHR with Vulkan compute: `decoder::dnx::DnxDecoder`, with the frame type and two-frame queue of the ProRes decoder. It takes DNxHD 4:2:2 at 8 and 10 bits (compression IDs 1235, 1237, 1238, 1250 to 1253, 1258 and 1259), DNxHR LB, SQ and HQ at 8 bits, HQX at 10 bits and DNxHR 444 as 10-bit YCbCr. Every sample equals FFmpeg's C `dnxhd` decoder on an RTX 4080 SUPER (NVIDIA 620.73.04). 12-bit, RGB-coded 4:4:4, DNxHD 444, alpha and interlace return `PixelForgeError::Dnx`. `decoder::dnx::frame_size` gives the length of a frame from its header.
+- Add `DecodedFrame::ready`: the timeline point a decoded picture is complete at, for a consumer on another queue to wait on in the submission that first reads it. It stays valid after the decoder is dropped, for as long as the context lives.
 
 ### Changed
 

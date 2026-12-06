@@ -828,8 +828,7 @@ impl Drop for DecoderCommon {
         // staging buffers and fences below are freed nothing is in flight.
         self.destroy_session();
         unsafe {
-            let device = self.context.device().clone();
-            self.pipeline.destroy(&device);
+            self.pipeline.destroy(&self.context);
             self.context
                 .device()
                 .destroy_command_pool(self.command_pool, None);

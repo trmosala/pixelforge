@@ -17,6 +17,7 @@ use crate::decoder::DecodedFrame;
 use crate::decoder::common::{DecoderCommon, DpbImage};
 use crate::encoder::{BitDepth, ChromaFormat};
 use crate::error::{PixelForgeError, Result};
+use crate::sync::TimelinePoint;
 use crate::video::find_memory_type;
 use crate::vulkan::VideoContext;
 
@@ -258,9 +259,14 @@ enum Retained {
     Pool { image: Arc<DpbImage> },
 }
 
+/// A retained picture and the point its pixels are complete at.
+type RetainedAt = (Retained, TimelinePoint);
+
 /// A buffered picture, awaiting its turn in display order.
 struct ReorderEntry {
     retained: Retained,
+    /// See [`DecodedFrame::ready`].
+    ready: TimelinePoint,
     /// Whether this picture's image can be sampled without a copy. Recorded at
     /// retain time, since it depends on which storage the picture ended up in.
     sampleable: bool,
@@ -329,7 +335,7 @@ impl ReorderBuffer {
             out.extend(self.drain_all());
         }
 
-        let retained = self.retain(common, picture)?;
+        let (retained, ready) = self.retain(common, picture)?;
         // A pool copy is always sampleable; a pinned DPB image only if the
         // device gave the session a picture format supporting SAMPLED.
         let (sampleable, plane_views) = match retained {
@@ -342,6 +348,7 @@ impl ReorderBuffer {
         };
         self.buffered.push(ReorderEntry {
             retained,
+            ready,
             sampleable,
             plane_views,
             generation: picture.generation,
@@ -367,7 +374,11 @@ impl ReorderBuffer {
     ///
     /// Pins its DPB slot when the session has room to spare, and copies it out
     /// otherwise. See [`Retained`].
-    fn retain(&mut self, common: &mut DecoderCommon, picture: &DecodedPicture) -> Result<Retained> {
+    fn retain(
+        &mut self,
+        common: &mut DecoderCommon,
+        picture: &DecodedPicture,
+    ) -> Result<RetainedAt> {
         let session = common.session()?;
         //
         // The budget counts every pin that exists, not just this buffer's:
@@ -382,7 +393,7 @@ impl ReorderBuffer {
             } else {
                 session.dpb_entry(picture.slot).0
             };
-            return Ok(Retained::Slot {
+            let retained = Retained::Slot {
                 pin: FramePin::DpbSlot {
                     slot: picture.slot,
                     pins: session.slot_pins.clone(),
@@ -394,13 +405,16 @@ impl ReorderBuffer {
                 image_view: picture.image_view,
                 layout: picture.layout,
                 array_layer: picture.array_layer,
-            });
+            };
+            // The picture's own decode is submitted by now. A picture shown
+            // again decoded nothing, and any later point covers it too.
+            return Ok((retained, common.pipeline.decoded_point()));
         }
 
         let image = self.pool.acquire(common, picture)?;
         common.record_picture_copy(picture, image.image)?;
         common.submit_copy()?;
-        Ok(Retained::Pool { image })
+        Ok((Retained::Pool { image }, common.pipeline.copied_point()))
     }
 
     /// Release buffered pictures once their GPU work has completed.
@@ -474,6 +488,7 @@ impl ReorderBuffer {
             plane_views: entry.plane_views,
             vp9_color: entry.vp9_color,
             generation: entry.generation,
+            ready: entry.ready,
             pin: Some(pin),
         }
     }
@@ -566,13 +581,18 @@ mod tests {
             .enable_validation(std::env::var_os("PIXELFORGE_VALIDATION").is_some())
             .build()?;
         let mut downloader = YuvDownloader::new(&context)?;
-        let mut decoder = Decoder::new(context, DecodeConfig::new(Codec::H264).with_byte_stream())?;
+        let mut decoder = Decoder::new(
+            context.clone(),
+            DecodeConfig::new(Codec::H264).with_byte_stream(),
+        )?;
         decoder.decode(include_bytes!("../../tests/data/bframes.264"), 0)?;
         decoder.flush()?;
         let frame = loop {
             let FramePoll::Frame(frame) = decoder.try_next_frame()? else {
                 panic!("expected a copied frame")
             };
+            // Delivered frames are complete, pinned ones included.
+            context.wait_point(frame.ready())?;
             if frame.layout() == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
                 break frame;
             }
@@ -584,6 +604,8 @@ mod tests {
         let before = downloader.download(&frame)?;
         drop(decoder);
         assert_eq!(allocation.strong_count(), 1);
+        // The point outlives the decoder that made it.
+        context.wait_point(frame.ready())?;
         let after = downloader.download(&frame)?;
         assert!(before.y == after.y && before.uv == after.uv);
         drop(frame);

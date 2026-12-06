@@ -47,6 +47,7 @@ use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::decoder::DecodedFrame;
 use crate::error::{PixelForgeError, Result};
+use crate::sync::TimelinePoint;
 use crate::video::{
     SlotSync, TimelineChain, allocate_command_buffers, create_bitstream_buffer, create_fence,
     map_bitstream_buffer,
@@ -188,6 +189,17 @@ impl DecodePipeline {
     /// Index of the slot being recorded, for storage kept per slot elsewhere.
     pub(crate) fn current_index(&self) -> usize {
         self.current_slot
+    }
+
+    /// Reached once every decode submitted so far has run. A picture read in
+    /// place is ready for another queue at the point taken after its decode.
+    pub(crate) fn decoded_point(&self) -> TimelinePoint {
+        TimelinePoint::new(self.decodes.semaphore(), self.decodes.last_value())
+    }
+
+    /// Reached once every reorder copy submitted so far has run.
+    pub(crate) fn copied_point(&self) -> TimelinePoint {
+        TimelinePoint::new(self.copies.semaphore(), self.copies.last_value())
     }
 
     /// Wait until the current slot's previous submission is finished, so its
@@ -442,12 +454,14 @@ impl DecodePipeline {
         }
     }
 
-    /// Destroy every slot's resources and both timelines.
+    /// Destroy every slot's resources. The timelines go with the context: a
+    /// frame may still carry a point on one after its decoder has gone.
     ///
     /// # Safety
     ///
     /// All queues that may reference these resources must be idle.
-    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
+    pub(crate) unsafe fn destroy(&mut self, context: &VideoContext) {
+        let device = context.device();
         // Join the completion thread before freeing the fences it waits on.
         self.shutdown();
 
@@ -465,10 +479,8 @@ impl DecodePipeline {
                 device.destroy_fence(slot.transfer_fence, None);
             }
         }
-        unsafe {
-            self.decodes.destroy(device);
-            self.copies.destroy(device);
-        }
+        context.retire_semaphore(self.decodes.semaphore());
+        context.retire_semaphore(self.copies.semaphore());
     }
 }
 
