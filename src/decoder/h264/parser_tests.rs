@@ -511,9 +511,12 @@ fn reorder_depth_without_vui() {
     // The rest of the SPS is untouched by removing the VUI.
     let (with, without) = (sps_of(BFRAMES), sps_of(NOVUI));
     assert_eq!(without.max_num_reorder_frames, None);
+    assert_eq!(without.vui, Default::default());
+    assert!(with.vui.timing.is_some());
     assert_eq!(
         super::parser::Sps {
             max_num_reorder_frames: with.max_num_reorder_frames,
+            vui: with.vui,
             ..without
         },
         with

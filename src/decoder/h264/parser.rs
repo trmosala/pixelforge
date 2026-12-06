@@ -131,6 +131,26 @@ pub struct Sps {
     /// the stream does not signal it, in which case [`Self::reorder_depth`]
     /// infers it.
     pub max_num_reorder_frames: Option<u32>,
+    /// What the VUI says of the pictures. A VUI that is cut short keeps the
+    /// fields before the cut.
+    pub vui: Vui,
+}
+
+/// The fields of `vui_parameters()` (Annex E.1.1) that describe the pictures.
+/// `None` is a field the stream does not carry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Vui {
+    /// `vui_parameters_present_flag`.
+    pub present: bool,
+    /// `aspect_ratio_idc`, with `sar_width` and `sar_height` for 255.
+    pub aspect_ratio: Option<(u8, u16, u16)>,
+    pub video_full_range_flag: Option<bool>,
+    /// `colour_primaries`, `transfer_characteristics`, `matrix_coefficients`.
+    pub colour: Option<[u8; 3]>,
+    /// `chroma_sample_loc_type_top_field`.
+    pub chroma_sample_loc_type: Option<u32>,
+    /// `num_units_in_tick` and `time_scale`.
+    pub timing: Option<(u32, u32)>,
 }
 
 /// Where a stream's reorder depth comes from. See [`Sps::reorder_depth`].
@@ -342,23 +362,27 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
     // must be parsed to get there; a malformed/truncated VUI just leaves the
     // value unset and the decoder falls back to a conservative bound.
     if r.flag().unwrap_or(false) {
-        sps.max_num_reorder_frames = parse_vui_reorder(&mut r).ok().flatten();
+        sps.vui.present = true;
+        sps.max_num_reorder_frames = parse_vui(&mut r, &mut sps.vui).ok().flatten();
     }
 
     Ok(sps)
 }
 
-/// Parse `vui_parameters()` (Annex E.1.1) far enough to recover
-/// `max_num_reorder_frames`. Every field before it is parsed only to advance.
-fn parse_vui_reorder(r: &mut BitReader) -> Result<Option<u32>> {
+/// Parse `vui_parameters()` (Annex E.1.1) as far as
+/// `max_num_reorder_frames`, which it returns. `vui` gets the fields that
+/// describe the pictures; the rest is parsed only to advance.
+fn parse_vui(r: &mut BitReader, vui: &mut Vui) -> Result<Option<u32>> {
     if r.flag()? {
         // aspect_ratio_info_present_flag
-        let aspect_ratio_idc = r.bits(8)?;
+        let aspect_ratio_idc = r.bits(8)? as u8;
         // Extended_SAR
-        if aspect_ratio_idc == 255 {
-            let _sar_width = r.bits(16)?;
-            let _sar_height = r.bits(16)?;
-        }
+        let (width, height) = if aspect_ratio_idc == 255 {
+            (r.bits(16)? as u16, r.bits(16)? as u16)
+        } else {
+            (0, 0)
+        };
+        vui.aspect_ratio = Some((aspect_ratio_idc, width, height));
     }
     if r.flag()? {
         // overscan_appropriate_flag
@@ -367,23 +391,20 @@ fn parse_vui_reorder(r: &mut BitReader) -> Result<Option<u32>> {
     if r.flag()? {
         // video_signal_type_present_flag
         let _video_format = r.bits(3)?;
-        let _video_full_range_flag = r.flag()?;
+        vui.video_full_range_flag = Some(r.flag()?);
         if r.flag()? {
             // colour_description_present_flag
-            let _colour_primaries = r.bits(8)?;
-            let _transfer_characteristics = r.bits(8)?;
-            let _matrix_coefficients = r.bits(8)?;
+            vui.colour = Some([r.bits(8)? as u8, r.bits(8)? as u8, r.bits(8)? as u8]);
         }
     }
     if r.flag()? {
         // chroma_loc_info_present_flag
-        let _top = r.ue()?;
+        vui.chroma_sample_loc_type = Some(r.ue()?);
         let _bottom = r.ue()?;
     }
     if r.flag()? {
         // timing_info_present_flag
-        let _num_units_in_tick = r.bits(32)?;
-        let _time_scale = r.bits(32)?;
+        vui.timing = Some((r.bits(32)?, r.bits(32)?));
         let _fixed_frame_rate_flag = r.flag()?;
     }
     let nal_hrd = r.flag()?;
