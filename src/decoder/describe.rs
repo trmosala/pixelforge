@@ -540,6 +540,12 @@ mod tests {
         match describe_stream(Codec::H264, &sps) {
             Err(PixelForgeError::InvalidInput(why)) => assert!(why.contains("out of range")),
             other => panic!("{other:?}"),
+        } // High profile, 4:2:0, with a luma depth of 264 bits: sps_id 0, chroma_format_idc 1,
+        // then bit_depth_luma_minus8 256 as eight zeros, a one and 0000 0001.
+        let deep: [u8; 11] = [0, 0, 0, 1, 0x67, 100, 0, 30, 0xa0, 0x08, 0x08];
+        match describe_stream(Codec::H264, &deep) {
+            Err(PixelForgeError::InvalidInput(why)) => assert!(why.contains("above 6"), "{why}"),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -291,7 +291,14 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         level_idc: r.bits(8)? as u8,
         ..Default::default()
     };
-    sps.sps_id = r.ue()? as u8;
+    // A value above its range would otherwise wrap when it is narrowed.
+    let bounded = |value: u32, max: u32, what: &str| match value <= max {
+        true => Ok(value as u8),
+        false => Err(PixelForgeError::InvalidInput(format!(
+            "H.264 SPS: {what} is {value}, above {max}"
+        ))),
+    };
+    sps.sps_id = bounded(r.ue()?, 31, "seq_parameter_set_id")?;
 
     // High-profile family carries chroma/bit-depth syntax.
     sps.chroma_format_idc = 1;
@@ -299,12 +306,12 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
-        sps.chroma_format_idc = r.ue()? as u8;
+        sps.chroma_format_idc = bounded(r.ue()?, 3, "chroma_format_idc")?;
         if sps.chroma_format_idc == 3 {
             sps.separate_colour_plane_flag = r.flag()?;
         }
-        sps.bit_depth_luma_minus8 = r.ue()? as u8;
-        sps.bit_depth_chroma_minus8 = r.ue()? as u8;
+        sps.bit_depth_luma_minus8 = bounded(r.ue()?, 6, "bit_depth_luma_minus8")?;
+        sps.bit_depth_chroma_minus8 = bounded(r.ue()?, 6, "bit_depth_chroma_minus8")?;
         sps.qpprime_y_zero_transform_bypass_flag = r.flag()?;
         sps.seq_scaling_matrix_present_flag = r.flag()?;
         if sps.seq_scaling_matrix_present_flag {
