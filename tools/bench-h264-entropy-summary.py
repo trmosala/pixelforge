@@ -3,7 +3,8 @@
 
 usage: bench-h264-entropy-summary.py OUT [CLIP...]   (default: every clip found)
 
-A clip's frame rate is the number after "p" in its name, as in `intra422-2160p30-cabac`.
+A clip's frame rate is the number after its line count and "p" in its name, as in
+`intra422-2160p30-cabac`.
 Side B's figure for a clip is the lowest, over its counts in flight, of the median of its
 runs' elapsed time per picture. The gates compare it with the frame period and with side
 A's planes-ready time at its better thread count, and take the key picture latency from
@@ -46,7 +47,7 @@ print("| --- | --- | ---: | ---: | ---: | --- |")
 bands = []
 notes = []
 for clip in clips:
-    period = 1000 / int(re.search(r"p(\d+)", clip).group(1))
+    period = 1000 / int(re.search(r"\d+p(\d+)", clip).group(1))
     configs = sorted({p.rsplit(".", 2)[1] for p in glob.glob(f"{out}/{clip}.run*.json")},
                      key=lambda c: (c[:3], int(c[3:])))
     sides = {}
