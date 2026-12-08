@@ -298,6 +298,13 @@ impl Sps {
         (plus1 != 0).then(|| self.dec_pic_buf_mgr.max_num_reorder_pics[tid] as usize + plus1 - 1)
     }
 
+    /// The extensions of this set that the decoder does not implement, when
+    /// it carries one of them.
+    pub fn unsupported_extension(&self) -> Option<&'static str> {
+        (self.sps_scc_extension_flag || self.sps_multilayer_extension_flag)
+            .then_some("screen content and multi-layer extensions")
+    }
+
     /// SubWidthC and SubHeightC: the luma samples one conformance-window
     /// unit covers (clause 7.4.3.2.1).
     fn window_units(&self) -> (u32, u32) {

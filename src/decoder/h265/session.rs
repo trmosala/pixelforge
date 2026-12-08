@@ -124,10 +124,10 @@ impl H265Decoder {
                 )));
             }
         };
-        if sps.sps_scc_extension_flag || sps.sps_multilayer_extension_flag {
-            return Err(PixelForgeError::Unsupported(
-                "H.265 decode: screen content and multi-layer extensions".to_string(),
-            ));
+        if let Some(extension) = sps.unsupported_extension() {
+            return Err(PixelForgeError::Unsupported(format!(
+                "H.265 decode: {extension}"
+            )));
         }
         // The Std profile enum uses the coded values.
         let profile_idc = sps.profile_tier_level.general_profile_idc as u32;
@@ -135,18 +135,15 @@ impl H265Decoder {
         Ok((profile, chroma_format, bit_depth))
     }
 
-    /// The parser records these PPS extensions by flag only. Decoding as if
-    /// they were absent would give wrong pictures.
+    /// Decoding as if an extension the parser only records were absent would
+    /// give wrong pictures.
     fn check_pps(pps: &Pps) -> Result<()> {
-        if pps.pps_multilayer_extension_flag
-            || pps.pps_3d_extension_flag
-            || pps.pps_scc_extension_flag
-        {
-            return Err(PixelForgeError::Unsupported(
-                "H.265 decode: multi-layer, 3D and screen content PPS extensions".to_string(),
-            ));
+        match pps.unsupported_extension() {
+            Some(extension) => Err(PixelForgeError::Unsupported(format!(
+                "H.265 decode: {extension}"
+            ))),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Create (or recreate) the Vulkan session for the given parameter sets.
@@ -586,6 +583,8 @@ mod tests {
             ..Default::default()
         };
         assert!(H265Decoder::check_pps(&range).is_ok());
+        assert_eq!(range.unsupported_extension(), None);
+        assert_eq!(sps_420_8().unsupported_extension(), None);
         for pps in [
             Pps {
                 pps_multilayer_extension_flag: true,

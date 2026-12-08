@@ -327,6 +327,8 @@ impl PlaneReader {
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
+        // The shader reads from the image's origin, where these fixtures' pictures start.
+        assert_eq!((frame.offset_x(), frame.offset_y()), (0, 0));
         let push = [frame.width(), frame.height()];
         let y_size = self.width as u64 * self.height as u64;
 

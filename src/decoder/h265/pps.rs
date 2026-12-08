@@ -82,6 +82,17 @@ pub(crate) struct Pps {
     pub range_extension: PpsRangeExtension,
 }
 
+impl Pps {
+    /// The extensions of this set that the decoder does not implement, when
+    /// it carries one of them. The parser records them by flag only.
+    pub fn unsupported_extension(&self) -> Option<&'static str> {
+        (self.pps_multilayer_extension_flag
+            || self.pps_3d_extension_flag
+            || self.pps_scc_extension_flag)
+            .then_some("multi-layer, 3D and screen content PPS extensions")
+    }
+}
+
 // The driver takes the coded tile syntax; the derived sizes are for tests.
 #[cfg(test)]
 impl Pps {

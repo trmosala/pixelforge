@@ -387,20 +387,25 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.frame_crop_bottom_offset = r.ue()?;
         // The rectangle must leave a picture (clause 7.4.2.1.1). Consumers
         // read from its offset, so one past the coded size must not get out.
+        // The size is from the fields themselves, in 64 bits: one out of
+        // range is refused later, and `coded_width` would overflow on it.
         let (crop_x, crop_y) = sps.crop_units();
-        let outside = |unit: u32, a: u32, b: u32, size: u32| {
-            u64::from(unit) * (u64::from(a) + u64::from(b)) >= u64::from(size)
+        let width = (u64::from(sps.pic_width_in_mbs_minus1) + 1) * 16;
+        let height = (u64::from(sps.pic_height_in_map_units_minus1) + 1)
+            * if sps.frame_mbs_only_flag { 16 } else { 32 };
+        let outside = |unit: u32, a: u32, b: u32, size: u64| {
+            u64::from(unit) * (u64::from(a) + u64::from(b)) >= size
         };
         if outside(
             crop_x,
             sps.frame_crop_left_offset,
             sps.frame_crop_right_offset,
-            sps.coded_width(),
+            width,
         ) || outside(
             crop_y,
             sps.frame_crop_top_offset,
             sps.frame_crop_bottom_offset,
-            sps.coded_height(),
+            height,
         ) {
             return Err(PixelForgeError::InvalidInput(
                 "H.264 SPS: cropping rectangle leaves no picture".to_string(),

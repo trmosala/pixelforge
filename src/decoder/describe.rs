@@ -54,6 +54,12 @@ pub struct StreamDescription {
     pub interlaced: bool,
     /// The sequence parameter set carries VUI parameters (H.264, H.265).
     pub vui: bool,
+    /// H.265: the extensions the active parameter sets carry and this crate's
+    /// decoder does not implement, which is why it returns `Unsupported` for
+    /// the stream: screen content or multi-layer in the sequence set,
+    /// multi-layer, 3D or screen content in the picture set of the first
+    /// picture. `None` when they carry none, and for the other codecs.
+    pub unsupported_extension: Option<&'static str>,
 }
 
 fn invalid(what: &str) -> PixelForgeError {
@@ -195,6 +201,7 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                     .and_then(|(units, scale)| Some((scale, units.checked_mul(2)?))),
                 interlaced: !sps.frame_mbs_only_flag,
                 vui: sps.vui.present,
+                unsupported_extension: None,
             })
         }
         Codec::H265 => {
@@ -213,8 +220,12 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                     }
                     NalType::Pps => {
                         let ids = (r.ue()?, r.ue()?);
-                        pictures.retain(|&(id, _)| id != ids.0);
-                        pictures.push(ids);
+                        // A set this cannot read in full is the decoder's to refuse.
+                        let extension = h265::pps::parse_pps(nal.payload())
+                            .ok()
+                            .and_then(|pps| pps.unsupported_extension());
+                        pictures.retain(|&(id, _, _)| id != ids.0);
+                        pictures.push((ids.0, ids.1, extension));
                     }
                     kind if kind.is_vcl() => {
                         // first_slice_segment_in_pic_flag, then
@@ -224,11 +235,12 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                         active = Some(
                             pictures
                                 .iter()
-                                .find(|&&(picture, _)| picture == id)
-                                .and_then(|&(_, sequence)| {
-                                    sets.iter().position(|sps| {
+                                .find(|&&(picture, _, _)| picture == id)
+                                .and_then(|&(_, sequence, extension)| {
+                                    let at = sets.iter().position(|sps| {
                                         u32::from(sps.sps_seq_parameter_set_id) == sequence
-                                    })
+                                    })?;
+                                    Some((at, extension))
                                 })
                                 .ok_or_else(|| invalid("the first H.265 slice names a parameter set the data lacks"))?,
                         );
@@ -240,7 +252,9 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
             if sets.is_empty() {
                 return Err(invalid("no H.265 sequence parameter set"));
             }
-            let sps = sets.swap_remove(active.unwrap_or(0));
+            // Parameter sets alone are described by the first sequence set.
+            let (at, picture_extension) = active.unwrap_or((0, None));
+            let sps = sets.swap_remove(at);
             let shift = chroma_shift(sps.chroma_format_idc);
             // Conformance window offsets count chroma samples.
             let (unit_x, unit_y) = shift.map_or((1, 1), |(x, y)| (1 << x, 1 << y));
@@ -295,6 +309,7 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                     .map(|vui| (vui.vui_time_scale, vui.vui_num_units_in_tick)),
                 interlaced: vui.is_some_and(|vui| vui.field_seq_flag),
                 vui: vui.is_some(),
+                unsupported_extension: sps.unsupported_extension().or(picture_extension),
             })
         }
         Codec::AV1 => {
@@ -336,6 +351,7 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                     }),
                 interlaced: false,
                 vui: false,
+                unsupported_extension: None,
             })
         }
         Codec::VP9 => {
@@ -366,6 +382,7 @@ pub fn describe_stream(codec: Codec, data: &[u8]) -> Result<StreamDescription> {
                 frame_rate: None,
                 interlaced: false,
                 vui: false,
+                unsupported_extension: None,
             })
         }
     }
@@ -540,7 +557,17 @@ mod tests {
         match describe_stream(Codec::H264, &sps) {
             Err(PixelForgeError::InvalidInput(why)) => assert!(why.contains("out of range")),
             other => panic!("{other:?}"),
-        } // High profile, 4:2:0, with a luma depth of 264 bits: sps_id 0, chroma_format_idc 1,
+        }
+        // The same with a width of 2^28 macroblocks, more than 32 bits of samples, and a
+        // cropping rectangle of no offsets: the rectangle is checked without an overflow.
+        let cropped = [
+            0, 0, 0, 1, 0x67, 66, 0, 30, 0xda, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x3f, 0xd0,
+        ];
+        match describe_stream(Codec::H264, &cropped) {
+            Err(PixelForgeError::InvalidInput(why)) => assert!(why.contains("out of range")),
+            other => panic!("{other:?}"),
+        }
+        // High profile, 4:2:0, with a luma depth of 264 bits: sps_id 0, chroma_format_idc 1,
         // then bit_depth_luma_minus8 256 as eight zeros, a one and 0000 0001.
         let deep: [u8; 11] = [0, 0, 0, 1, 0x67, 100, 0, 30, 0xa0, 0x08, 0x08];
         match describe_stream(Codec::H264, &deep) {
