@@ -1,6 +1,6 @@
 # PixelForge Shaders
 
-Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding.
+Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding, and for parsing H.264 slice data.
 
 ## Shaders
 
@@ -24,6 +24,27 @@ decoder. The profile's code tables and weights come from the host in the
 metadata buffer, and its block count, depth and level shift as push constants.
 `dnx_idct444.spv` is `dnx_idct.comp` compiled with `-DBLOCKS=12` for the
 12-block macroblocks of 4:4:4.
+
+**h264_entropy.comp** — the entropy decoding of H.264 alone, for measuring it: one
+invocation parses the slice data of one slice, CABAC or CAVLC, to its last bit (Rec.
+ITU-T H.264 clauses 7.3.4, 7.3.5, 9.2 and 9.3). It reads the bytes as they are in
+the NAL unit, emulation prevention included, keeps what the next macroblock needs
+of its neighbours, and reports the macroblocks it found, a hash of what it parsed
+and the bins or bits it used. It writes no coefficient and reconstructs nothing.
+Frame macroblocks of I, P and B slices at any chroma format and depth; the host
+(`decoder::h264_entropy`) refuses fields, separate colour planes, slice groups, data
+partitioning and SP and SI slices. Its tables come from the text of the
+specification through `scripts/h264_entropy_tables.py`.
+
+```bash
+cargo run --release -p pixelforge-tools --bin h264_entropy -- clip.264
+cargo test --test h264_entropy -- --ignored --nocapture
+```
+
+The shader is written in the subset of GLSL that is also C++, and
+`tools/h264_entropy_host.cpp` runs the same text on the CPU, a slice at a time, on
+the buffers `h264_entropy --dump` writes. It prints the lines of
+`h264_entropy --pictures`, so the two can be compared.
 
 ```bash
 ffmpeg -i clip.mov -map 0:v:0 -c:v copy -f data frames.dnx
@@ -67,6 +88,11 @@ This compiles the shaders to SPIR-V 1.3 (Vulkan 1.1, optimized), the newest
 version a Vulkan 1.1 device must accept: pixelforge also runs on a device the
 caller created, which can be 1.1. The `.spv` files are included in source via
 `include_bytes!`, so rerun this after editing a `.comp` and commit the result.
+
+`h264_entropy.spv` is compiled without `-O`. The optimizer inlines every call, the
+module grows from 100 KB to 4 MB, and on NVIDIA 620.73.04 it runs no faster. That
+driver takes about two minutes to build the pipeline the first time it sees the
+shader, with or without `-O`, and reads it from its cache after that.
 
 Two more are outside the library. `examples/shader/sample_frame.comp` reads a
 decoded frame through a sampler-YCbCr conversion and writes RGBA, which is what

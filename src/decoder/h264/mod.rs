@@ -3,6 +3,7 @@
 //! parser does the host-side syntax work; this module owns the Vulkan
 //! session, the decoded picture buffer and the per-picture record/submit flow.
 
+pub mod entropy;
 pub(crate) mod parser;
 
 /// Parser tests against real x264 streams (host-side, no GPU). In-crate so they

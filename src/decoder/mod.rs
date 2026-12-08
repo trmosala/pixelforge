@@ -762,4 +762,5 @@ pub mod dnx;
 pub mod prores;
 
 pub use describe::{StreamDescription, describe_stream};
+pub use h264::entropy as h264_entropy;
 pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};

@@ -27,6 +27,12 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Where the next bit is: its byte in the payload, its bit in that byte, and the zero
+    /// bytes counted so far, the current byte included once its first bit is read.
+    pub fn position(&self) -> (usize, u32, u32) {
+        (self.byte_pos, self.bit_pos, self.zero_run)
+    }
+
     /// Read a single bit.
     pub fn bit(&mut self) -> Result<u32> {
         if self.bit_pos == 0 {

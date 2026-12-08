@@ -613,6 +613,17 @@ pub struct SliceHeader {
 
 /// Parse the leading portion of a slice header.
 pub fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHeader> {
+    Ok(parse_slice_header_reader(nal, sps, pps)?.0)
+}
+
+/// [`parse_slice_header`], with the reader left after `dec_ref_pic_marking()` and
+/// `num_ref_idx_l0_active_minus1` and `num_ref_idx_l1_active_minus1`, for a caller that
+/// reads the rest of the header.
+pub(crate) fn parse_slice_header_reader<'a>(
+    nal: &NalUnit<'a>,
+    sps: &Sps,
+    pps: &Pps,
+) -> Result<(SliceHeader, BitReader<'a>, [u32; 2])> {
     let mut r = BitReader::new(nal.payload());
     let first_mb_in_slice = r.ue()?;
     let slice_type_raw = r.ue()?;
@@ -721,7 +732,7 @@ pub fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHe
         RefPicMarking::default()
     };
 
-    Ok(SliceHeader {
+    let header = SliceHeader {
         first_mb_in_slice,
         slice_type,
         pps_id,
@@ -731,7 +742,12 @@ pub fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHe
         pic_order_cnt_lsb,
         delta_pic_order_cnt,
         marking,
-    })
+    };
+    Ok((
+        header,
+        r,
+        [num_ref_idx_l0_active_minus1, num_ref_idx_l1_active_minus1],
+    ))
 }
 
 /// `ref_pic_list_modification()` (clause 7.3.3.1).
