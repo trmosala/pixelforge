@@ -45,6 +45,8 @@ const CRA_START: &[u8] = include_bytes!("../../../tests/data/cra_start.265");
 const TEMPORAL: &[u8] = include_bytes!("../../../tests/data/temporal.265");
 const SCALING: &[u8] = include_bytes!("../../../tests/data/scaling.265");
 const BPYRAMID: &[u8] = include_bytes!("../../../tests/data/bpyramid.265");
+const CROP_MAIN10: &[u8] = include_bytes!("../../../tests/data/crop_main10.265");
+const CROP_444_10: &[u8] = include_bytes!("../../../tests/data/crop444_10.265");
 
 /// Every fixture, with the number of pictures it holds and the number ffmpeg
 /// outputs.
@@ -316,6 +318,21 @@ fn parses_sps_and_vps() {
         (2, 2)
     );
     assert_eq!(main10.display_dimensions(), (172, 140));
+    assert_eq!(main10.display_offset(), (0, 0));
+
+    // The same stream with a window that starts 6 luma samples in and 2 down:
+    // the offsets count chroma samples, which are two luma samples at 4:2:0.
+    let cropped = &parse_stream("crop_main10", CROP_MAIN10).sps[0];
+    assert_eq!(
+        (cropped.conf_win_left_offset, cropped.conf_win_top_offset),
+        (3, 1)
+    );
+    assert_eq!(cropped.display_offset(), (6, 2));
+    assert_eq!(cropped.display_dimensions(), (166, 138));
+    // At 4:4:4 a unit is one luma sample, so the window may start on an odd one.
+    let cropped = &parse_stream("crop444_10", CROP_444_10).sps[0];
+    assert_eq!(cropped.display_offset(), (3, 5));
+    assert_eq!(cropped.display_dimensions(), (173, 139));
 
     // Three temporal sub-layers; every one signals the same DPB sizes.
     let parsed = parse_stream("temporal", TEMPORAL);

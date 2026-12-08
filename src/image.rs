@@ -894,10 +894,22 @@ impl YuvDownloader {
         }
 
         // Crop to the visible region: the image has the coded size, padded
-        // up to the codec's block size. An odd size rounds the chroma up.
+        // up to the codec's block size, and the picture may start inside it.
+        // An odd size rounds the chroma up.
         let visible_y = frame.width as usize * bytes;
         let visible_uv = frame.width.div_ceil(sub_x) as usize * 2 * bytes;
         let uv_rows = frame.height.div_ceil(sub_y) as usize;
+        let (left, top) = (frame.offset_x as usize, frame.offset_y as usize);
+        let (uv_left, uv_top) = (left / sub_x as usize, top / sub_y as usize);
+        if left + frame.width as usize > coded_width as usize
+            || top + frame.height as usize > coded_height as usize
+            || uv_left * 2 * bytes + visible_uv > uv_stride
+            || uv_top + uv_rows > chroma_height as usize
+        {
+            return Err(PixelForgeError::InvalidInput(
+                "Frame's visible region lies outside its image".to_string(),
+            ));
+        }
         let mut y = Vec::with_capacity(visible_y * frame.height as usize);
         let mut uv = Vec::with_capacity(visible_uv * uv_rows);
         unsafe {
@@ -916,13 +928,13 @@ impl YuvDownloader {
             }
             for row in 0..frame.height as usize {
                 y.extend_from_slice(std::slice::from_raw_parts(
-                    data.add(row * y_stride),
+                    data.add((top + row) * y_stride + left * bytes),
                     visible_y,
                 ));
             }
             for row in 0..uv_rows {
                 uv.extend_from_slice(std::slice::from_raw_parts(
-                    data.add(y_size + row * uv_stride),
+                    data.add(y_size + (uv_top + row) * uv_stride + uv_left * 2 * bytes),
                     visible_uv,
                 ));
             }

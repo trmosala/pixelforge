@@ -227,3 +227,29 @@ fn rps_bit_count_excludes_emulation_prevention() {
     assert_eq!(set.delta_poc_s0, vec![-32768, -65536]);
     assert_eq!(set.used_s0, vec![false, true]);
 }
+
+/// A conformance window that leaves no picture is refused where it is read: a
+/// consumer reads each frame from the window's offset.
+#[test]
+fn conformance_window_must_leave_a_picture() {
+    let refused = |left: u32, right: u32, top: u32, bottom: u32| {
+        let mut w = BitWriter::default();
+        // VPS id, one sub-layer, temporal nesting; then a Main
+        // profile_tier_level, whose other 88 bits this test leaves zero.
+        w.u(4, 0).u(3, 0).flag(true).u(8, 1);
+        for _ in 0..11 {
+            w.u(8, 0);
+        }
+        // SPS id, 4:2:0, 64x64, and the window.
+        w.ue(0).ue(1).ue(64).ue(64).flag(true);
+        w.ue(left).ue(right).ue(top).ue(bottom);
+        // The stream ends here, so one that passes the check fails later.
+        let error = super::sps::parse_sps(&w.finish()).expect_err("a truncated SPS");
+        error.to_string().contains("conformance window")
+    };
+    // A unit is two luma samples at 4:2:0, so 32 of them are the whole 64.
+    assert!(refused(16, 16, 0, 0));
+    assert!(refused(0, 0, 31, 1));
+    assert!(refused(u32::MAX - 1, u32::MAX - 1, 0, 0));
+    assert!(!refused(16, 15, 31, 0));
+}

@@ -183,17 +183,39 @@ impl Sps {
         frame_height_in_mbs * 16
     }
 
+    /// CropUnitX and CropUnitY: the luma samples one cropping unit covers
+    /// (clause 7.4.2.1.1).
+    fn crop_units(&self) -> (u32, u32) {
+        let (crop_x, crop_y) = match self.chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        (
+            crop_x,
+            crop_y * if self.frame_mbs_only_flag { 1 } else { 2 },
+        )
+    }
+
+    /// Where the cropping rectangle starts in the coded picture, in luma
+    /// samples from its left and its top.
+    pub fn display_offset(&self) -> (u32, u32) {
+        let (crop_x, crop_y) = self.crop_units();
+        if self.frame_cropping_flag {
+            (
+                crop_x * self.frame_crop_left_offset,
+                crop_y * self.frame_crop_top_offset,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
     /// Display (cropped) dimensions.
     pub fn display_dimensions(&self) -> (u32, u32) {
         let (mut width, mut height) = (self.coded_width(), self.coded_height());
         if self.frame_cropping_flag {
-            let (crop_x, crop_y) = match self.chroma_format_idc {
-                0 => (1, 1),
-                1 => (2, 2),
-                2 => (2, 1),
-                _ => (1, 1),
-            };
-            let crop_y = crop_y * if self.frame_mbs_only_flag { 1 } else { 2 };
+            let (crop_x, crop_y) = self.crop_units();
             width = width.saturating_sub(
                 crop_x * (self.frame_crop_left_offset + self.frame_crop_right_offset),
             );
@@ -363,6 +385,27 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.frame_crop_right_offset = r.ue()?;
         sps.frame_crop_top_offset = r.ue()?;
         sps.frame_crop_bottom_offset = r.ue()?;
+        // The rectangle must leave a picture (clause 7.4.2.1.1). Consumers
+        // read from its offset, so one past the coded size must not get out.
+        let (crop_x, crop_y) = sps.crop_units();
+        let outside = |unit: u32, a: u32, b: u32, size: u32| {
+            u64::from(unit) * (u64::from(a) + u64::from(b)) >= u64::from(size)
+        };
+        if outside(
+            crop_x,
+            sps.frame_crop_left_offset,
+            sps.frame_crop_right_offset,
+            sps.coded_width(),
+        ) || outside(
+            crop_y,
+            sps.frame_crop_top_offset,
+            sps.frame_crop_bottom_offset,
+            sps.coded_height(),
+        ) {
+            return Err(PixelForgeError::InvalidInput(
+                "H.264 SPS: cropping rectangle leaves no picture".to_string(),
+            ));
+        }
     }
     // The only VUI field the decoder needs is max_num_reorder_frames, which
     // sits at the very end (in the bitstream restriction). Everything before it

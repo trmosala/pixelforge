@@ -766,7 +766,9 @@ impl DecoderCommon {
     /// Mark `slot` as decoded into, and describe the picture now in it for
     /// output. Call after the picture's decode is submitted.
     ///
-    /// `width` and `height` are the visible (cropped) size.
+    /// `width` and `height` are the visible (cropped) size. A codec whose
+    /// visible picture does not start at the image's origin sets `offset` on
+    /// the result.
     pub fn decoded_picture(
         &mut self,
         slot: u8,
@@ -803,6 +805,7 @@ impl DecoderCommon {
             height,
             coded_width: session.coded_width,
             coded_height: session.coded_height,
+            offset: (0, 0),
             pts,
             display_order,
             is_keyframe,

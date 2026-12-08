@@ -129,17 +129,6 @@ impl H265Decoder {
                 "H.265 decode: screen content and multi-layer extensions".to_string(),
             ));
         }
-        // A picture is handed out as its coded image plus a visible size, and
-        // every consumer reads that size from the image's origin. A window
-        // that starts anywhere else would show the wrong rectangle.
-        if sps.conformance_window_flag
-            && (sps.conf_win_left_offset != 0 || sps.conf_win_top_offset != 0)
-        {
-            return Err(PixelForgeError::Unsupported(format!(
-                "H.265 decode: conformance window with a left or top offset ({}, {})",
-                sps.conf_win_left_offset, sps.conf_win_top_offset
-            )));
-        }
         // The Std profile enum uses the coded values.
         let profile_idc = sps.profile_tier_level.general_profile_idc as u32;
         let profile = DecodeProfile::h265(profile_idc, chroma_format, bit_depth);
@@ -385,9 +374,10 @@ impl H265Decoder {
         self.common.submit_decode()?;
 
         let (width, height) = sps.display_dimensions();
-        let frame =
+        let mut frame =
             self.common
                 .decoded_picture(slot, width, height, pts, state.poc, state.is_keyframe);
+        frame.offset = sps.display_offset();
         self.dpb.as_mut().expect("active").end_picture(slot, &state);
 
         Ok(if state.pic_output_flag {
@@ -542,23 +532,23 @@ mod tests {
     #[test]
     fn stream_forms_this_decoder_lacks_are_unsupported_not_invalid() {
         assert!(H265Decoder::profile_for(&sps_420_8()).is_ok());
-        // Right and bottom offsets only shrink the visible size.
+        // A conformance window is decoded wherever it starts: the frame says
+        // where. The offsets count chroma samples, two luma samples at 4:2:0.
         let cropped = Sps {
+            pic_width_in_luma_samples: 64,
+            pic_height_in_luma_samples: 64,
             conformance_window_flag: true,
+            conf_win_left_offset: 3,
             conf_win_right_offset: 2,
+            conf_win_top_offset: 1,
             conf_win_bottom_offset: 2,
             ..sps_420_8()
         };
         assert!(H265Decoder::profile_for(&cropped).is_ok());
+        assert_eq!(cropped.display_offset(), (6, 2));
+        assert_eq!(cropped.display_dimensions(), (54, 58));
+        assert_eq!(sps_420_8().display_offset(), (0, 0));
         for sps in [
-            Sps {
-                conf_win_left_offset: 1,
-                ..cropped.clone()
-            },
-            Sps {
-                conf_win_top_offset: 1,
-                ..cropped.clone()
-            },
             Sps {
                 sps_scc_extension_flag: true,
                 ..sps_420_8()

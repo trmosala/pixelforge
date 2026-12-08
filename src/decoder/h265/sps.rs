@@ -298,15 +298,33 @@ impl Sps {
         (plus1 != 0).then(|| self.dec_pic_buf_mgr.max_num_reorder_pics[tid] as usize + plus1 - 1)
     }
 
-    /// Display (conformance-window cropped) dimensions.
-    ///
-    /// The offsets are in chroma sample units (clause 7.4.3.2.1).
-    pub fn display_dimensions(&self) -> (u32, u32) {
-        let (sub_width_c, sub_height_c) = match self.chroma_array_type() {
+    /// SubWidthC and SubHeightC: the luma samples one conformance-window
+    /// unit covers (clause 7.4.3.2.1).
+    fn window_units(&self) -> (u32, u32) {
+        match self.chroma_array_type() {
             1 => (2, 2),
             2 => (2, 1),
             _ => (1, 1),
-        };
+        }
+    }
+
+    /// Where the conformance window starts in the coded picture, in luma
+    /// samples from its left and its top.
+    pub fn display_offset(&self) -> (u32, u32) {
+        let (sub_width_c, sub_height_c) = self.window_units();
+        if self.conformance_window_flag {
+            (
+                sub_width_c * self.conf_win_left_offset,
+                sub_height_c * self.conf_win_top_offset,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Display (conformance-window cropped) dimensions.
+    pub fn display_dimensions(&self) -> (u32, u32) {
+        let (sub_width_c, sub_height_c) = self.window_units();
         let mut width = self.pic_width_in_luma_samples;
         let mut height = self.pic_height_in_luma_samples;
         if self.conformance_window_flag {
@@ -350,6 +368,25 @@ pub(crate) fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.conf_win_right_offset = r.ue()?;
         sps.conf_win_top_offset = r.ue()?;
         sps.conf_win_bottom_offset = r.ue()?;
+        // The window must leave a picture (clause 7.4.3.2.1). Consumers read
+        // from its offset, so one past the coded size must not get out.
+        let (sub_width_c, sub_height_c) = sps.window_units();
+        let outside = |unit: u32, a: u32, b: u32, size: u32| {
+            u64::from(unit) * (u64::from(a) + u64::from(b)) >= u64::from(size)
+        };
+        if outside(
+            sub_width_c,
+            sps.conf_win_left_offset,
+            sps.conf_win_right_offset,
+            sps.pic_width_in_luma_samples,
+        ) || outside(
+            sub_height_c,
+            sps.conf_win_top_offset,
+            sps.conf_win_bottom_offset,
+            sps.pic_height_in_luma_samples,
+        ) {
+            return Err(invalid("SPS: conformance window leaves no picture"));
+        }
     }
     sps.bit_depth_luma_minus8 = r.ue_max(8, "bit_depth_luma_minus8")? as u8;
     sps.bit_depth_chroma_minus8 = r.ue_max(8, "bit_depth_chroma_minus8")? as u8;

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `DecodedFrame::vp9_color`: the colour space and range of the frame that coded a VP9 picture, also when a `show_existing_frame` shows it.
 - Decode progressive DNxHD and DNxHR with Vulkan compute: `decoder::dnx::DnxDecoder`, with the frame type and two-frame queue of the ProRes decoder. It takes DNxHD 4:2:2 at 8 and 10 bits (compression IDs 1235, 1237, 1238, 1250 to 1253, 1258 and 1259), DNxHR LB, SQ and HQ at 8 bits, HQX at 10 bits and DNxHR 444 as 10-bit YCbCr. Every sample equals FFmpeg's C `dnxhd` decoder on an RTX 4080 SUPER (NVIDIA 620.73.04). 12-bit, RGB-coded 4:4:4, DNxHD 444, alpha and interlace return `PixelForgeError::Dnx`. `decoder::dnx::frame_size` gives the length of a frame from its header.
 - Add `DecodedFrame::ready`: the timeline point a decoded picture is complete at, for a consumer on another queue to wait on in the submission that first reads it. It stays valid after the decoder is dropped, for as long as the context lives.
+- Add `DecodedFrame::offset_x` and `offset_y`: where the visible picture starts in the frame's image, in luma samples. H.265 streams whose conformance window has a left or top offset decode, and are no longer `Unsupported`. A consumer reads `width` x `height` from that offset; `YuvDownloader` does. Checked against ffmpeg at 4:2:0 8- and 10-bit and 4:4:4 10-bit on an RTX 4080 SUPER (NVIDIA 620.73.04).
 - Add `VideoContext::lock_submissions`, to hold while the host submits work that waits on one of the context's timeline points. NVIDIA 620.73.04 loses the device when that submission and a decoder's own run at once on two threads.
 
 ### Changed
@@ -30,7 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A device pixelforge creates enables the decode extension of every codec it decodes. Only `VK_KHR_video_decode_h264` was enabled.
-- Reject H.265 streams whose conformance window has a left or top offset, and those with multi-layer, 3D or screen content PPS extensions. They decoded to the wrong pictures.
+- Reject H.265 streams with multi-layer, 3D or screen content PPS extensions. They decoded to the wrong pictures.
+- An H.264 cropping rectangle with a left or top offset is reported through `DecodedFrame::offset_x` and `offset_y`. The frame gave the cropped size and no offset, so reading it from the image's origin showed the wrong rectangle.
+- An H.264 cropping rectangle or H.265 conformance window that leaves no picture is `InvalidInput` when the sequence parameter set is parsed.
 - Find a picture format offered without `SAMPLED` when the sampled list holds only other formats.
 - Ask again when the video format list comes back `VK_INCOMPLETE`.
 - A VP9 superframe index with an empty frame, or one that does not account for every byte before it, is `InvalidInput`. The frame or the tail used to be dropped.

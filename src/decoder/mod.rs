@@ -246,6 +246,8 @@ pub struct DecodedFrame {
     pub(crate) height: u32,
     pub(crate) coded_width: u32,
     pub(crate) coded_height: u32,
+    pub(crate) offset_x: u32,
+    pub(crate) offset_y: u32,
     pub(crate) pts: u64,
     pub(crate) display_order: i32,
     pub(crate) is_keyframe: bool,
@@ -267,7 +269,9 @@ impl DecodedFrame {
     /// (`G8_B8R8_2PLANE_420_UNORM`) or P010 for 10-bit streams. The image is
     /// in `VIDEO_DECODE_DPB_KHR` or `VIDEO_DECODE_DST_KHR` layout (see
     /// [`layout`](Self::layout)) and sized to the coded dimensions; only the
-    /// `width` x `height` top-left region contains the visible picture.
+    /// `width` x `height` region that starts at
+    /// ([`offset_x`](Self::offset_x), [`offset_y`](Self::offset_y)) contains
+    /// the visible picture.
     ///
     /// Created with `TRANSFER_SRC` and, where the device allows it,
     /// `SAMPLED` (see [`sampleable`](Self::sampleable)). Reading it from a
@@ -348,6 +352,25 @@ impl DecodedFrame {
     /// Visible (cropped) height in pixels.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Where the visible picture starts in [`image`](Self::image): luma
+    /// samples from the image's left edge.
+    ///
+    /// Zero for most streams, whose cropping only trims the right and the
+    /// bottom. An H.264 cropping rectangle or an H.265 conformance window may
+    /// start anywhere, and reading `width` x `height` from the image's origin
+    /// then shows the wrong rectangle. The offset is a whole number of chroma
+    /// samples, so a chroma plane starts at the offset divided by its
+    /// subsampling.
+    pub fn offset_x(&self) -> u32 {
+        self.offset_x
+    }
+
+    /// Where the visible picture starts in [`image`](Self::image): luma
+    /// samples from the image's top edge. See [`offset_x`](Self::offset_x).
+    pub fn offset_y(&self) -> u32 {
+        self.offset_y
     }
 
     /// Coded width in pixels (image width).

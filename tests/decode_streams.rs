@@ -9,6 +9,13 @@
 //! with `-pix_fmt yuv444p`, `yuv444p10le`, `yuv422p10le`, `yuv420p12le` and
 //! `yuv444p12le`.
 //!
+//! The `crop*` streams have a picture that starts inside the coded image: a
+//! left and a top offset written into the SPS of another fixture with ffmpeg
+//! 8.1, `-c copy -bsf:v hevc_metadata=crop_left=L:crop_top=T` (`h264_metadata`
+//! for `crop.264`). `crop.265` is `bpyramid.265` with 4 and 6, `crop_main10.265`
+//! is `main10.265` with 6 and 2, `crop444_10.265` is `rext444_10.265` with 3
+//! and 5, and `crop.264` is `bframes.264` with 6 and 2.
+//!
 //! The streams are the fixtures in `tests/data`; how each was made is in the
 //! parser tests that use them. Each is fed as a byte stream that the decoder
 //! frames itself, and takes whichever output path the device offers.
@@ -206,6 +213,7 @@ stream_tests! {
     h264_novui_poc2: Codec::H264, "novui_poc2.264", "nv12";
     h264_multislice: Codec::H264, "multislice.264", "nv12";
     h264_zerolatency: Codec::H264, "zerolatency.264", "nv12";
+    h264_crop: Codec::H264, "crop.264", "nv12";
     h265_closedgop: Codec::H265, "closedgop.265", "nv12";
     h265_bpyramid: Codec::H265, "bpyramid.265", "nv12";
     h265_cra_start: Codec::H265, "cra_start.265", "nv12";
@@ -219,6 +227,9 @@ stream_tests! {
     h265_rext444_10: Codec::H265, "rext444_10.265", "p410le";
     h265_rext420_12: Codec::H265, "rext420_12.265", "p012le";
     h265_rext444_12: Codec::H265, "rext444_12.265", "p412le";
+    h265_crop: Codec::H265, "crop.265", "nv12";
+    h265_crop_main10: Codec::H265, "crop_main10.265", "p010le";
+    h265_crop444_10: Codec::H265, "crop444_10.265", "p410le";
     vp9_altref: Codec::VP9, "vp9/altref.ivf", "nv12";
     vp9_multiarf: Codec::VP9, "vp9/multiarf.ivf", "nv12";
     vp9_realtime: Codec::VP9, "vp9/realtime.ivf", "nv12";

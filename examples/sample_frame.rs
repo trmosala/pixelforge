@@ -371,6 +371,11 @@ impl Sampler {
 
     /// Sample one frame and return its RGBA pixels.
     fn sample(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        // This shader reads from the image's origin. A picture that starts
+        // inside the image would come out as the wrong rectangle.
+        if (frame.offset_x(), frame.offset_y()) != (0, 0) {
+            return Err("this example does not sample a picture cropped at its left or top".into());
+        }
         self.resize_for(frame)?;
         let view = self.frame_view(frame)?;
         let device = self.device.clone();
