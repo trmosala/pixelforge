@@ -125,7 +125,7 @@ impl H265Decoder {
             }
         };
         if let Some(extension) = sps.unsupported_extension() {
-            return Err(PixelForgeError::Unsupported(format!(
+            return Err(PixelForgeError::UnsupportedExtension(format!(
                 "H.265 decode: {extension}"
             )));
         }
@@ -139,7 +139,7 @@ impl H265Decoder {
     /// give wrong pictures.
     fn check_pps(pps: &Pps) -> Result<()> {
         match pps.unsupported_extension() {
-            Some(extension) => Err(PixelForgeError::Unsupported(format!(
+            Some(extension) => Err(PixelForgeError::UnsupportedExtension(format!(
                 "H.265 decode: {extension}"
             ))),
             None => Ok(()),
@@ -545,6 +545,7 @@ mod tests {
         assert_eq!(cropped.display_offset(), (6, 2));
         assert_eq!(cropped.display_dimensions(), (54, 58));
         assert_eq!(sps_420_8().display_offset(), (0, 0));
+        // An extension is told apart from a layout or depth the decoder lacks.
         for sps in [
             Sps {
                 sps_scc_extension_flag: true,
@@ -554,6 +555,16 @@ mod tests {
                 sps_multilayer_extension_flag: true,
                 ..sps_420_8()
             },
+        ] {
+            let error = H265Decoder::profile_for(&sps)
+                .err()
+                .expect("an unsupported extension");
+            assert!(
+                matches!(error, PixelForgeError::UnsupportedExtension(_)),
+                "{error}"
+            );
+        }
+        for sps in [
             Sps {
                 chroma_format_idc: 0,
                 ..sps_420_8()
@@ -600,7 +611,10 @@ mod tests {
             },
         ] {
             let error = H265Decoder::check_pps(&pps).expect_err("an unsupported PPS extension");
-            assert!(matches!(error, PixelForgeError::Unsupported(_)), "{error}");
+            assert!(
+                matches!(error, PixelForgeError::UnsupportedExtension(_)),
+                "{error}"
+            );
         }
     }
 }

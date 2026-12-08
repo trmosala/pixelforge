@@ -30,6 +30,13 @@ pub enum PixelForgeError {
     #[error("Unsupported stream: {0}")]
     Unsupported(String),
 
+    /// The stream is valid, but its parameter sets carry an extension this
+    /// decoder does not implement, named here: H.265 multi-layer, 3D or
+    /// screen content. Apart from [`Self::Unsupported`] so that a caller can
+    /// tell it from a profile, layout or depth the decoder lacks.
+    #[error("Unsupported stream extension: {0}")]
+    UnsupportedExtension(String),
+
     /// The device was lost: a driver reset, a GPU hang, or the GPU going
     /// away. Nothing made from this context works any more. Drop the
     /// encoders, decoders and the context, and make a new context.
