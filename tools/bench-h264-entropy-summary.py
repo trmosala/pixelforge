@@ -11,9 +11,10 @@ A's planes-ready time at its better thread count, and take the key picture laten
 the runs with one picture in flight on the 2160-line clips. A's elapsed time per picture
 is printed beside its planes-ready time and decides nothing.
 
-The verdict is the protocol's only when every clip has RUNS (5) runs of each of the five
-configurations and every run started idle and exited 0. Otherwise the bands are printed
-as measured and the last line says what is missing.
+The verdict is the protocol's only for its six clips, five runs of each of the five
+configurations, every run started idle and exited 0. Anything less (fewer clips, RUNS set
+to another number of rounds, a run that was not idle) prints the bands as measured, and the
+last line says what is missing.
 """
 import glob
 import json
@@ -53,7 +54,13 @@ bands = []
 notes = []
 RUNS = int(os.environ.get("RUNS", 5))
 CONFIGS = ["cpu16", "cpu32", "gpu1", "gpu4", "gpu8"]
-missing, not_idle, total, latencies = [], 0, 0, []
+# The clips of the protocol note of 2026-12-08.
+PROTOCOL = ["intra422-1080p60-cabac", "intra422-1080p60-cavlc-10slices", "intra422-2160p30-cabac",
+            "intra422-2160p30-cavlc-8slices", "longgop10-1080p60", "longgop10-2160p30"]
+missing = [f"no runs of {clip}" for clip in PROTOCOL if clip not in clips]
+if RUNS != 5:
+    missing.append(f"{RUNS} rounds, where the protocol has 5")
+not_idle, total, latencies = 0, 0, []
 for clip in clips:
     period = 1000 / int(re.search(r"\d+p(\d+)", clip).group(1))
     configs = sorted({p.rsplit(".", 2)[1] for p in glob.glob(f"{out}/{clip}.run*.json")},
@@ -86,7 +93,7 @@ for clip in clips:
             f"{a[1]:.3f} ms ({band(ratio, 2, 8)}), and {elapsed_ratio:.2f} times A's elapsed {a[0]:.3f} ms a "
             f"picture, which decides nothing")
     bands += [band(share, 0.5, 1.0), band(ratio, 2, 8)]
-    if "2160p" in clip and "gpu1" in sides:
+    if "2160p" in clip and "gpu1" in sides and all(r["key_latency_ms"] for r in sides["gpu1"][2]):
         keys = [r["key_latency_ms"]["median"] for r in sides["gpu1"][2]]
         latencies.append(clip)
         latency = statistics.median(keys)
