@@ -440,6 +440,8 @@ uint blockCavlc(uint table, uint n) {
     if (total < n) {
         uint zeros = (n == 4u) ? V_ZEROS_2X2 : ((n == 8u) ? V_ZEROS_2X4 : V_ZEROS);
         zerosLeft = vlc(zeros + total - 1u);
+        // The 4x4 tables also serve a block of 15 coefficients, which has one place less.
+        if (zerosLeft > n - total) { fail(E_RANGE); return total; }
         mix(zerosLeft);
     }
     for (uint i = 1u; i < total && zerosLeft > 0u; ++i) {
@@ -901,7 +903,8 @@ void run(uint index) {
     results[r] = err;
     results[r + 1u] = count;
     results[r + 2u] = sum;
-    results[r + 3u] = (sCabac != 0u) ? bins : bitsUsed;
+    // The CAVLC count starts at slice_data( ), not at the byte the slice header ends in.
+    results[r + 3u] = (sCabac != 0u) ? bins : bitsUsed - (slices[s + 2u] & 0xffu);
 }
 
 #ifndef HOST

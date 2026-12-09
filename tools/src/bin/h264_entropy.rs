@@ -229,24 +229,36 @@ fn bench_cpu(ctx: VideoContext, units: &[&[u8]], threads: usize) -> Result<Strin
                 let f = &*frame;
                 let size = (f.width as u32, f.height as u32);
                 let layout = av_pix_fmt_desc_get(f.format);
-                if layout.is_null() || (*layout).nb_components != 3 || f.linesize[0] < f.width * 2 {
-                    return Err("expected three planes of 16-bit samples from FFmpeg".into());
+                if layout.is_null() || (*layout).nb_components != 3 {
+                    return Err("expected three planes from FFmpeg".into());
                 }
                 let chroma = (
                     size.0.div_ceil(1 << (*layout).log2_chroma_w),
                     size.1.div_ceil(1 << (*layout).log2_chroma_h),
                 );
-                // The textures are made on the first picture, inside its interval.
-                let textures = match &consumer {
-                    Some(textures) => textures,
-                    None => consumer.insert(consumer::Consumer::new(
-                        &ctx,
-                        size,
-                        chroma,
-                        ash::vk::Format::R16_UINT,
-                        true,
-                    )?),
+                // The upload copies whole rows of 16-bit samples from each plane.
+                let rows = [size.0, chroma.0, chroma.0].map(|width| 2 * i64::from(width));
+                if (0..3).any(|i| f.data[i].is_null() || i64::from(f.linesize[i]) < rows[i]) {
+                    return Err("expected rows of 16-bit samples from FFmpeg".into());
+                }
+                // The textures are made on the first picture, inside its interval, and
+                // every later picture must have its size and layout.
+                let (textures, made_for) = match &consumer {
+                    Some(made) => made,
+                    None => {
+                        let textures = consumer::Consumer::new(
+                            &ctx,
+                            size,
+                            chroma,
+                            ash::vk::Format::R16_UINT,
+                            true,
+                        )?;
+                        consumer.insert((textures, (size, chroma)))
+                    }
                 };
+                if *made_for != (size, chroma) {
+                    return Err("the pictures change size or chroma layout".into());
+                }
                 textures
                     .upload([0, 1, 2].map(|i| (f.data[i].cast_const(), f.linesize[i] as usize)))?;
                 av_frame_unref(frame);

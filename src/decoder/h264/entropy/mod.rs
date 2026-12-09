@@ -189,13 +189,12 @@ impl Headers {
                     }
                     NalType::Slice | NalType::IdrSlice => {
                         let (pps, sps) = self.parameters(nal.payload())?;
-                        size = (sps.pic_width_in_mbs_minus1 + 1)
-                            * (sps.pic_height_in_map_units_minus1 + 1);
                         key |= nal.nal_type == NalType::IdrSlice;
                         cabac = pps.entropy_coding_mode_flag;
                         slices += 1;
                         let record =
                             record(&nal, sps, pps, batch.bytes.len(), batch.scratch_words)?;
+                        size = record[7];
                         batch.scratch_words += TOP_WORDS * record[6] as usize;
                         batch.records.extend(record);
                         batch.bytes.extend(nal.payload());
@@ -295,8 +294,17 @@ fn record(
     if byte >= end {
         return Err(invalid("H.264 slice without slice data"));
     }
-    let width = sps.pic_width_in_mbs_minus1 + 1;
-    let size = width * (sps.pic_height_in_map_units_minus1 + 1);
+    // The largest frame of any level is 139,264 macroblocks, and at most 1,055 on a side
+    // (Table A-1 and A.3.1, level 6.2). An unchecked size would overflow, or bound the
+    // shader's loop by a picture no stream can have.
+    let width = sps.pic_width_in_mbs_minus1.saturating_add(1);
+    let height = sps.pic_height_in_map_units_minus1.saturating_add(1);
+    if width.max(height) > 1055 || width * height > 139_264 {
+        return Err(invalid(
+            "H.264 sequence parameter set: the picture is larger than any level allows",
+        ));
+    }
+    let size = width * height;
     if header.first_mb_in_slice >= size {
         return Err(invalid(
             "H.264 slice header: first_mb_in_slice is outside the picture",
