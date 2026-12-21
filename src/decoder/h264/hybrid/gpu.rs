@@ -91,12 +91,12 @@ fn too_large() -> PixelForgeError {
     PixelForgeError::NoSuitableDevice("H.264 picture exceeds device limits".into())
 }
 
-/// Residual, intra and output passes, shared by every slot.
+/// Residual, intra, output and filter passes, shared by every slot.
 struct Passes {
     ctx: VideoContext,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 3],
+    pipelines: [vk::Pipeline; 4],
 }
 
 const BUFFERS: usize = 4;
@@ -108,7 +108,7 @@ impl Passes {
             ctx: ctx.clone(),
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 3],
+            pipelines: [vk::Pipeline::null(); 4],
         };
         let d = ctx.device();
         let mut bindings = [vk::DescriptorSetLayoutBinding::default(); BUFFERS + 1];
@@ -143,10 +143,11 @@ impl Passes {
                 )
                 .map_err(PixelForgeError::vk("vkCreatePipelineLayout"))?;
         }
-        let shaders: [&[u8]; 3] = [
+        let shaders: [&[u8]; 4] = [
             include_bytes!("../../../../shader/h264_residual.spv"),
             include_bytes!("../../../../shader/h264_intra.spv"),
             include_bytes!("../../../../shader/h264_output.spv"),
+            include_bytes!("../../../../shader/h264_filter.spv"),
         ];
         for (pipeline, bytes) in passes.pipelines.iter_mut().zip(shaders) {
             let none = vk::SpecializationInfo::default();
@@ -232,10 +233,14 @@ impl Slot {
     pub fn submit(&mut self, picture: &mut Picture, planes: Planes) -> Result<HybridFrame> {
         // The macroblocks point into one list of coefficients for the whole picture.
         let mut coefficients = 0;
-        for (index, slice) in picture.slices.iter_mut().enumerate() {
+        let slices = picture.slices.iter_mut().zip(&picture.filters);
+        for (index, (slice, filter)) in slices.enumerate() {
+            // There are fewer than 2^18 macroblocks, and so slices. An offset is -6 to 6.
+            let [alpha, beta] = filter.offsets.map(|o| (o + 6) as u32);
+            let word = index as u32 | filter.disable << 18 | alpha << 20 | beta << 24;
             for macroblock in &mut slice.macroblocks {
                 macroblock.first_coefficient += coefficients;
-                macroblock.slice = index as u32;
+                macroblock.slice = word;
             }
             coefficients += slice.coefficients.len() as u32;
         }
@@ -324,13 +329,27 @@ impl Slot {
         let transfer = vk::PipelineStageFlags::TRANSFER;
         barrier(transfer, stage, copied, read, &initial);
         run(0, [width, height]);
-        for wave in 0..width + 2 * (height - 1) {
-            barrier(stage, stage, write, read | write, &[]);
+        let waves = width + 2 * (height - 1);
+        let run_wave = |pipeline, wave: u32| {
             push(WAVE, &[wave]);
             // The rows y of the wave's macroblocks (wave - 2 * y, y).
             let first = (wave + 1).saturating_sub(width).div_ceil(2);
             let last = (wave / 2).min(height - 1);
-            run(1, [last + 1 - first, 1]);
+            run(pipeline, [last + 1 - first, 1]);
+        };
+        // The filter goes four waves behind. Prediction reads its neighbours before they
+        // are filtered, and they are at most three waves back; the filter of a macroblock
+        // changes itself and its left and upper neighbours, which are further back.
+        const BEHIND: u32 = 4;
+        let filtered = picture.filters.iter().any(|f| f.disable != 1);
+        for wave in 0..waves + if filtered { BEHIND } else { 0 } {
+            barrier(stage, stage, write, read | write, &[]);
+            if wave < waves {
+                run_wave(1, wave);
+            }
+            if filtered && wave >= BEHIND {
+                run_wave(3, wave - BEHIND);
+            }
         }
         barrier(stage, stage, write, read, &[]);
         let extent = planes[0].extent();

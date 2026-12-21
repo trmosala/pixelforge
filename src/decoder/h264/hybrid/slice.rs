@@ -38,8 +38,8 @@ pub struct Macroblock {
     pub intra_chroma_mode: u8,
     /// transform_size_8x8_flag.
     pub transform_8x8: bool,
-    /// QP'Y, QP'Cb and QP'Cr. Those of QPY 0 for an I_PCM macroblock, as the deblocking
-    /// filter wants them.
+    /// QP'Y, QP'Cb and QP'Cr. Those of QP'Y 0 for an I_PCM macroblock, for the deblocking
+    /// filter.
     pub qp: [u8; 3],
     /// CodedBlockPatternLuma, and CodedBlockPatternChroma from bit 4 up.
     pub coded_block_pattern: u8,
@@ -107,6 +107,7 @@ pub(super) struct SliceInfo {
     pub context_variant: usize,
     /// The first bit of slice_data( ) in the RBSP, cabac_alignment_one_bits passed.
     pub start_bit: usize,
+    pub filter: super::Filter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,14 +593,13 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
     /// row for the one below.
     fn end_macroblock(&mut self) {
         let range = 6 * (self.info.bit_depth[0] as i32 - 8);
-        // Only the filter reads the QP of an I_PCM macroblock: qPp is 0 (8.7.2.2).
         let kind = self.record.kind;
-        let qp = if kind == MacroblockKind::Pcm {
-            0
-        } else {
-            self.qp
+        // Only the filter reads the QP of an I_PCM macroblock. 8.7.2 gives it QPY 0, which is
+        // QP'Y 12 at 10 bits. FFmpeg's filter takes QP'Y 0, and its samples are the reference.
+        let at = match kind {
+            MacroblockKind::Pcm => 0,
+            _ => (self.qp + range) as usize,
         };
-        let at = (qp + range) as usize;
         let [cb, cr] = self.chroma_qp[at];
         self.record.qp = [at as u8, cb, cr];
         self.record.coefficients =
@@ -1694,6 +1694,7 @@ mod tests {
             chroma_qp_offset: [0; 2],
             context_variant: 0,
             start_bit: 0,
+            filter: Default::default(),
         }
     }
     fn ue(value: u32) -> String {

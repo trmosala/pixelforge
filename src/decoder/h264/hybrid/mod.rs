@@ -1,8 +1,7 @@
 //! The CPU half of a hybrid H.264 decoder, for the profiles no Vulkan Video device takes:
 //! High 10, High 4:2:2 and High 4:4:4 Predictive. The CPU decodes the entropy (CABAC and
 //! CAVLC) and the GPU reconstructs the picture from the symbols it writes.
-//! [`HybridDecoder`] is the whole of it, for intra pictures so far and without the
-//! deblocking filter.
+//! [`HybridDecoder`] is the whole of it, for intra pictures so far.
 //!
 //! [`EntropyDecoder`] reads parameter sets and slice headers on the caller's thread and
 //! parses slices on a pool of its own, one task a slice, so the slices of one picture and
@@ -63,7 +62,19 @@ pub struct Picture {
     pub height: u32,
     /// In macroblock order. Between them they hold every macroblock once.
     pub slices: Vec<SliceSymbols>,
+    /// Of each slice.
+    filters: Vec<Filter>,
     format: Format,
+}
+
+/// The deblocking filter of a slice.
+#[derive(Debug, Clone, Copy, Default)]
+struct Filter {
+    /// disable_deblocking_filter_idc: 0 for every edge, 1 for none, 2 for those within the
+    /// slice.
+    disable: u32,
+    /// slice_alpha_c0_offset_div2 and slice_beta_offset_div2.
+    offsets: [i32; 2],
 }
 
 /// What the reconstruction needs beside the symbols, the same for every slice.
@@ -197,6 +208,7 @@ impl EntropyDecoder {
             width: first.width as u32,
             height: (first.size / first.width) as u32,
             slices: Vec::new(),
+            filters: slices.iter().map(|(info, _)| info.filter).collect(),
             format,
         };
         self.pending.push_back((picture, self.pool.submit(slices)));
@@ -310,8 +322,17 @@ impl Headers {
                 "H.264 picture parameter set: a chroma quantizer offset is out of range",
             ));
         }
-        if pps.deblocking_filter_control_present_flag && r.ue()? != 1 {
-            let (_alpha, _beta) = (r.se()?, r.se()?);
+        let mut filter = Filter::default();
+        if pps.deblocking_filter_control_present_flag {
+            filter.disable = r.ue()?;
+            if filter.disable != 1 {
+                filter.offsets = [r.se()?, r.se()?];
+            }
+            if filter.disable > 2 || filter.offsets.iter().any(|o| !(-6..=6).contains(o)) {
+                return Err(invalid(
+                    "H.264 slice header: the deblocking filter is out of range",
+                ));
+            }
         }
         // cabac_alignment_one_bit
         let start_bit = match cabac {
@@ -360,6 +381,7 @@ impl Headers {
             chroma_qp_offset,
             context_variant,
             start_bit,
+            filter,
         };
         Ok((info, format))
     }

@@ -6,6 +6,7 @@
 // PASS 1 (h264_intra.spv) predicts one intra macroblock and adds the residual. One
 // wave of macroblocks (x, y) with x + 2 * y == pc.wave at a time.
 // PASS 2 (h264_output.spv) copies the visible rectangle to the frame's planes.
+// PASS 3 (h264_filter.spv) is the deblocking filter of one macroblock, in the same waves.
 //
 // Residuals and samples are two to a word, the even column in the low half. Blocks start
 // on even columns, so no two invocations write one word.
@@ -15,7 +16,7 @@
 #endif
 #if PASS == 0
 layout(local_size_x = 64) in;
-#elif PASS == 1
+#elif PASS == 1 || PASS == 3
 // 32 lanes for each component.
 layout(local_size_x = 96) in;
 #else
@@ -29,7 +30,7 @@ struct Macroblock {
     uint first;
     uint count;         // coefficients, then the coded mask of luma
     uint coded;
-    uint slice;
+    uint slice;         // its index, and from bit 18 its filter: see gpu.rs
 };
 layout(std430, binding = 0) readonly buffer Metadata {
     // LevelScale4x4 and LevelScale8x8 (8.5.9) by qP % 6, scaling list and raster place.
@@ -63,6 +64,20 @@ uint wordOf(uint c, uvec2 at) {
     return (start + at.y * plane.x + at.x) / 2;
 }
 int depthOf(uint c) { return int(pc.depth[min(c, 1)]); }
+
+#if PASS == 1 || PASS == 3
+uint component;
+int sampleAt(uvec2 position) {
+    uint word = samples[wordOf(component, position)];
+    return int((position.x & 1) != 0 ? word >> 16 : word & 0xffff);
+}
+// This invocation's macroblock of the wave, from the wave's lowest row.
+uvec2 macroblockAt() {
+    uint firstRow = pc.wave < pc.size.x ? 0 : (pc.wave - pc.size.x) / 2 + 1;
+    uint y = firstRow + gl_WorkGroupID.x;
+    return uvec2(pc.wave - 2 * y, y);
+}
+#endif
 
 #if PASS == 0
 
@@ -224,7 +239,6 @@ void main() {
 const int STRIDE = 25;
 shared int s[3 * 17 * STRIDE];
 
-uint component;
 int at(int x, int y) { return int(component) * 17 * STRIDE + (y + 1) * STRIDE + x + 1; }
 
 // The neighbours of the block being predicted, whose first sample is `origin`.
@@ -334,20 +348,13 @@ int mean(bool above, bool beside, int x, int y, int n) {
     return (sum + count / 2) / count;
 }
 
-int sampleAt(uvec2 position) {
-    uint word = samples[wordOf(component, position)];
-    return int((position.x & 1) != 0 ? word >> 16 : word & 0xffff);
-}
 int residualAt(uvec2 position) {
     uint word = residuals[wordOf(component, position)];
     return (position.x & 1) != 0 ? int(word) >> 16 : int(word << 16) >> 16;
 }
 
 void main() {
-    // The macroblocks of the wave, from its lowest row.
-    uint firstRow = pc.wave < pc.size.x ? 0 : (pc.wave - pc.size.x) / 2 + 1;
-    uvec2 mbAt = uvec2(0, firstRow + gl_WorkGroupID.x);
-    mbAt.x = pc.wave - 2 * mbAt.y;
+    uvec2 mbAt = macroblockAt();
     uint address = mbAt.y * pc.size.x + mbAt.x;
     Macroblock mb = macroblocks[address];
     uint kind = mb.kind & 255;
@@ -446,6 +453,113 @@ void main() {
         int x = 2 * (i % (extent.x / 2)), y = i / (extent.x / 2);
         samples[wordOf(component, base + uvec2(x, y))] =
             uint(s[at(x, y)]) | uint(s[at(x + 1, y)]) << 16;
+    }
+}
+
+#elif PASS == 3
+
+// The macroblock with the four rows above and the four columns left of it.
+shared int s[3 * 20 * 20];
+int at(int x, int y) { return int(component) * 400 + (y + 4) * 20 + x + 4; }
+
+// Tables 8-16 and 8-17, the last for bS 3.
+const int ALPHA[52] = int[](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10,
+    12, 13, 15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162,
+    182, 203, 226, 255, 255);
+const int BETA[52] = int[](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4,
+    4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18);
+const int TC0[52] = int[](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25);
+
+// 8.7.2.2 to 8.7.2.4 for the samples across an edge at `q`, `step` apart. A strong edge has
+// bS 4 and another bS 3.
+void filterLine(int q, int step, bool strong, int alpha, int beta, int tc0) {
+    int p0 = s[q - step], p1 = s[q - 2 * step], q0 = s[q], q1 = s[q + step];
+    if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta || abs(q1 - q0) >= beta) return;
+    // chromaStyleFilteringFlag leaves p2 and q2 out of it.
+    bool like = likeLuma(component);
+    int p2 = like ? s[q - 3 * step] : 0, q2 = like ? s[q + 2 * step] : 0;
+    bool flatP = like && abs(p2 - p0) < beta, flatQ = like && abs(q2 - q0) < beta;
+    if (strong) {
+        bool close = abs(p0 - q0) < (alpha >> 2) + 2;
+        if (flatP && close) {
+            s[q - step] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3;
+            s[q - 2 * step] = (p2 + p1 + p0 + q0 + 2) >> 2;
+            s[q - 3 * step] = (2 * s[q - 4 * step] + 3 * p2 + p1 + p0 + q0 + 4) >> 3;
+        } else {
+            s[q - step] = (2 * p1 + p0 + q1 + 2) >> 2;
+        }
+        if (flatQ && close) {
+            s[q] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3;
+            s[q + step] = (p0 + q0 + q1 + q2 + 2) >> 2;
+            s[q + 2 * step] = (2 * s[q + 3 * step] + 3 * q2 + q1 + q0 + p0 + 4) >> 3;
+        } else {
+            s[q] = (2 * q1 + q0 + p1 + 2) >> 2;
+        }
+        return;
+    }
+    int most = (1 << depthOf(component)) - 1;
+    int tc = like ? tc0 + int(flatP) + int(flatQ) : tc0 + 1;
+    int delta = clamp((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, -tc, tc);
+    s[q - step] = clamp(p0 + delta, 0, most);
+    s[q] = clamp(q0 - delta, 0, most);
+    int middle = (p0 + q0 + 1) >> 1;
+    if (flatP) s[q - 2 * step] = p1 + clamp((p2 + middle - (p1 << 1)) >> 1, -tc0, tc0);
+    if (flatQ) s[q + step] = q1 + clamp((q2 + middle - (q1 << 1)) >> 1, -tc0, tc0);
+}
+
+// QPY or QPC of a macroblock.
+int quantizer(Macroblock mb) {
+    return int((mb.quantizers >> (8 * component)) & 255) - 6 * (depthOf(component) - 8);
+}
+
+void main() {
+    uvec2 mbAt = macroblockAt();
+    uint address = mbAt.y * pc.size.x + mbAt.x;
+    Macroblock mb = macroblocks[address];
+    uint disable = (mb.slice >> 18) & 3;
+    if (disable == 1) return;
+    int offsetA = 2 * int((mb.slice >> 20) & 15) - 12, offsetB = 2 * int((mb.slice >> 24) & 15) - 12;
+    component = gl_LocalInvocationIndex / 32;
+    int lane = int(gl_LocalInvocationIndex % 32);
+    ivec2 extent = ivec2(blockSize(component));
+    ivec2 base = ivec2(mbAt) * extent;
+    int scale = depthOf(component) - 8;
+
+    for (int i = lane; i < 400; i += 32) {
+        ivec2 p = ivec2(i % 20, i / 20) - 4;
+        // The corner is no edge's. Nothing is left of or above the picture.
+        if (any(greaterThanEqual(p, extent)) || (p.x < 0 && p.y < 0) || any(lessThan(base + p, ivec2(0))))
+            continue;
+        s[at(p.x, p.y)] = sampleAt(uvec2(base + p));
+    }
+    barrier();
+    // Vertical edges from left to right, then horizontal ones from the top.
+    for (uint horizontal = 0; horizontal < 2; ++horizontal) {
+        uint outside = address - (horizontal != 0 ? pc.size.x : 1);
+        bool haveOutside = (horizontal != 0 ? mbAt.y : mbAt.x) > 0
+            && (disable == 0 || macroblocks[outside].slice == mb.slice);
+        int across = horizontal != 0 ? extent.y : extent.x, along = horizontal != 0 ? extent.x : extent.y;
+        for (int edge = 0; edge < 4; ++edge) {
+            bool wide = (mb.kind >> 24) != 0 && likeLuma(component);
+            if (4 * edge < across && !(wide && (edge & 1) != 0) && (edge > 0 || haveOutside)) {
+                int own = quantizer(mb);
+                int qp = (own + (edge > 0 ? own : quantizer(macroblocks[outside])) + 1) >> 1;
+                int a = clamp(qp + offsetA, 0, 51), b = clamp(qp + offsetB, 0, 51);
+                for (int k = lane; k < along; k += 32)
+                    filterLine(horizontal != 0 ? at(k, 4 * edge) : at(4 * edge, k),
+                        horizontal != 0 ? 20 : 1, edge == 0, ALPHA[a] << scale, BETA[b] << scale,
+                        TC0[a] << scale);
+            }
+            barrier();
+        }
+    }
+    for (int i = lane; i < 200; i += 32) {
+        ivec2 p = ivec2(2 * (i % 10), i / 10) - 4;
+        if (any(greaterThanEqual(p, extent)) || (p.x < 0 && p.y < 0) || any(lessThan(base + p, ivec2(0))))
+            continue;
+        samples[wordOf(component, uvec2(base + p))] =
+            uint(s[at(p.x, p.y)]) | uint(s[at(p.x + 1, p.y)]) << 16;
     }
 }
 

@@ -16,8 +16,7 @@ pub type HybridFrame = ProResFrame;
 /// H.264 at 4:2:0, 4:2:2 and 4:4:4 with 8 or 10 bits, entropy on the CPU and reconstruction
 /// with Vulkan compute.
 ///
-/// So far it takes pictures of I slices only, without the deblocking filter: what FFmpeg
-/// decodes with `-skip_loop_filter all`. Pictures come out in decode order.
+/// So far it takes pictures of I slices only. Pictures come out in decode order.
 pub struct HybridDecoder {
     entropy: EntropyDecoder,
     gpu: Gpu,

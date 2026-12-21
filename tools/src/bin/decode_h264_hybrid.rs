@@ -2,8 +2,6 @@
 //!
 //! `decode_h264_hybrid clip.264` writes every picture's planes to standard output, one
 //! after another: bytes at 8 bits, else 16-bit little-endian codes, as FFmpeg's rawvideo.
-//! The decoder has no deblocking filter yet, so its reference is
-//! `ffmpeg -skip_loop_filter all -i clip.264 -f rawvideo -`.
 //!
 //! `decode_h264_hybrid --bench IN_FLIGHT clip.264` times the decode with 16 parse threads,
 //! without a copy to a consumer, and prints one JSON line. The clip is in memory and one

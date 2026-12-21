@@ -1,5 +1,5 @@
 //! The hybrid H.264 decoder's intra reconstruction against FFmpeg's software decoder,
-//! sample for sample. The deblocking filter is not there yet, so FFmpeg skips its own.
+//! sample for sample.
 #[allow(dead_code)]
 mod common;
 
@@ -34,12 +34,20 @@ fn ffmpeg(args: &[&str]) -> TestResult<Vec<u8>> {
 /// Name, source, pixel format, quantizer and x264 parameters. Between them: every cell's
 /// layout and depth under both entropy coders, both transforms, flat, JVT and lopsided
 /// scaling matrices, unequal chroma quantizers up to both ends, several slices, sizes that
-/// are cropped, and `pcm` pictures whose noisy left half x264 codes as I_PCM.
-const STREAMS: [(&str, &str, &str, &str, &str); 15] = [
-    ("420-10-cabac", "322x202:12", "yuv420p10le", "20", ""),
+/// are cropped, `pcm` pictures whose noisy left half x264 codes as I_PCM, `coarse` ones
+/// where the right half has nearly the largest quantizer, and the deblocking filter off, on,
+/// with offsets and within slices only.
+const STREAMS: [(&str, &str, &str, &str, &str); 20] = [
+    (
+        "420-10-cabac",
+        "322x202:12",
+        "yuv420p10le",
+        "20",
+        "no-deblock=1",
+    ),
     ("420-10-cavlc", "322x202:12", "yuv420p10le", "26", "cabac=0"),
     (
-        "420-10-16x16-filtered",
+        "420-10-16x16",
         "320x240:0",
         "yuv420p10le",
         "40",
@@ -61,7 +69,7 @@ const STREAMS: [(&str, &str, &str, &str, &str); 15] = [
         "cqm=jvt:chroma-qp-offset=5",
     ),
     (
-        "422-10-high-qp-filtered",
+        "422-10-high-qp",
         "320x240:0",
         "yuv422p10le",
         "46",
@@ -89,15 +97,56 @@ const STREAMS: [(&str, &str, &str, &str, &str); 15] = [
         "30",
         "slices=5:cqm=jvt",
     ),
-    ("444-8-pcm", "96x64:100", "yuv444p", "6", "psy=0"),
+    (
+        "444-8-pcm",
+        "96x64:100",
+        "yuv444p",
+        "6",
+        "psy=0:no-deblock=1",
+    ),
     ("444-8-cavlc", "176x144:6", "yuv444p", "26", "cabac=0"),
     ("420-8-cabac", "176x144:6", "yuv420p", "24", ""),
     ("420-8-cavlc", "176x144:6", "yuv420p", "24", "cabac=0"),
+    (
+        "422-10-offsets",
+        "322x202:10",
+        "yuv422p10le",
+        "44",
+        "deblock=-2,4",
+    ),
+    (
+        "444-8-offsets",
+        "322x202:10",
+        "yuv444p",
+        "38",
+        "deblock=3,-1:cabac=0",
+    ),
+    (
+        "420-10-slices",
+        "322x202:10",
+        "yuv420p10le",
+        "38",
+        "slices=4:sliced-threads=1:threads=4",
+    ),
+    (
+        "422-10-pcm-coarse",
+        "96x64:100",
+        "yuv422p10le",
+        "50",
+        "psy=0:aq-mode=1:aq-strength=0.01",
+    ),
+    (
+        "444-10-pcm-coarse",
+        "96x64:100",
+        "yuv444p10le",
+        "50",
+        "psy=0:aq-mode=1:aq-strength=0.01:cabac=0",
+    ),
 ];
 
 #[test]
 #[ignore = "requires Vulkan compute and an ffmpeg with libx264"]
-fn matches_ffmpeg_without_its_deblocking_filter() -> TestResult {
+fn matches_ffmpeg() -> TestResult {
     let mut decoder = HybridDecoder::new(context()?, FOUR, FOUR)?;
     // The kinds and modes the streams use: 4x4, 8x8, 16x16, chroma, then I_PCM.
     let mut seen = [0u32; 5];
@@ -106,15 +155,20 @@ fn matches_ffmpeg_without_its_deblocking_filter() -> TestResult {
         let path =
             common::scratch_dir("h264-hybrid").join(format!("{name}-{}.264", std::process::id()));
         let path = path.to_str().ok_or("scratch path")?;
-        let source = match name.ends_with("pcm") {
+        // The coarse pictures have constant quality, whose region of interest is as fine as
+        // it gets, and no noise in the four columns at their edge, for the filter to act on.
+        let coarse = name.ends_with("coarse");
+        let (rate, noisy, region) = match coarse {
+            true => ("-crf", "iw/2-4", ",addroi=0:0:iw/2:ih:-1"),
+            false => ("-qp", "iw/2", ""),
+        };
+        let source = match name.contains("pcm") {
             true => format!(
-                "testsrc2=s={size}:r=30,split[a][b];[a]noise=alls={noise}:allf=t,crop=iw/2:ih:0:0[n];[b][n]overlay=0:0,format={format}"
+                "testsrc2=s={size}:r=30,split[a][b];[a]noise=alls={noise}:allf=t,crop={noisy}:ih:0:0[n];[b][n]overlay=0:0{region},format={format}"
             ),
             false => format!("testsrc2=s={size}:r=30,noise=alls={noise}:allf=t,format={format}"),
         };
-        // Of a stream with the filter on, FFmpeg skips it.
-        let off = u8::from(!name.ends_with("filtered"));
-        let params = format!("keyint=1:no-deblock={off}:{params}");
+        let params = format!("keyint=1:{params}");
         ffmpeg(&[
             "-f",
             "lavfi",
@@ -126,7 +180,7 @@ fn matches_ffmpeg_without_its_deblocking_filter() -> TestResult {
             "libx264",
             "-preset",
             "slower",
-            "-qp",
+            rate,
             qp,
             "-x264-params",
             params.trim_end_matches(':'),
@@ -135,15 +189,7 @@ fn matches_ffmpeg_without_its_deblocking_filter() -> TestResult {
             "-y",
             path,
         ])?;
-        let reference = ffmpeg(&[
-            "-skip_loop_filter",
-            "all",
-            "-i",
-            path,
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])?;
+        let reference = ffmpeg(&["-i", path, "-f", "rawvideo", "pipe:1"])?;
         let stream = std::fs::read(path)?;
         std::fs::remove_file(path)?;
         let units = access_units(&stream);
