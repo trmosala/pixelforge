@@ -69,6 +69,30 @@ impl<'a> Iterator for NalIterator<'a> {
     }
 }
 
+/// Write the RBSP of a NAL unit payload to `out`: the payload without its
+/// emulation prevention bytes. `out` keeps its memory between calls.
+pub(crate) fn unescape(payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(payload.len() + 8);
+    // The start of what is not copied yet, and the byte to look at next.
+    let (mut start, mut at) = (0, 2);
+    while at < payload.len() {
+        // A byte above 3 is neither the 3 of 0, 0, 3 nor one of its zeros, so
+        // the next candidate is three bytes on.
+        if payload[at] > 3 {
+            at += 3;
+        } else if payload[at] == 3 && payload[at - 1] == 0 && payload[at - 2] == 0 {
+            out.extend_from_slice(&payload[start..at]);
+            start = at + 1;
+            // The zero run starts again after the removed byte.
+            at += 3;
+        } else {
+            at += 1;
+        }
+    }
+    out.extend_from_slice(&payload[start..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +118,34 @@ mod tests {
         let stream = [0, 0, 1, 0, 0, 1, 0x41];
         let nals: Vec<_> = iter_nal_units(&stream).collect();
         assert_eq!(nals, vec![(3, &[0x41][..])]);
+    }
+
+    #[test]
+    fn unescapes_as_the_syntax_says() {
+        let slow = |data: &[u8]| {
+            let (mut out, mut zeros) = (Vec::new(), 0);
+            for &byte in data {
+                if zeros >= 2 && byte == 3 {
+                    zeros = 0;
+                    continue;
+                }
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+                out.push(byte);
+            }
+            out
+        };
+        let mut out = Vec::new();
+        // Every string of nine bytes from 0, 3 and 7.
+        for mut n in 0..3u32.pow(9) {
+            let data: [u8; 9] = std::array::from_fn(|_| {
+                let byte = [0, 3, 7][n as usize % 3];
+                n /= 3;
+                byte
+            });
+            for length in 0..=9 {
+                unescape(&data[..length], &mut out);
+                assert_eq!(out, slow(&data[..length]), "{:?}", &data[..length]);
+            }
+        }
     }
 }

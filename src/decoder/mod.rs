@@ -785,4 +785,6 @@ pub mod dnx;
 pub mod prores;
 
 pub use describe::{StreamDescription, describe_stream};
+#[doc(hidden)]
+pub use h264::hybrid as h264_hybrid;
 pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};

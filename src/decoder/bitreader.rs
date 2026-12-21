@@ -15,6 +15,8 @@ pub(crate) struct BitReader<'a> {
     bit_pos: u32,
     /// Number of consecutive zero bytes seen (for emulation prevention).
     zero_run: u32,
+    /// Emulation prevention bytes passed.
+    removed: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -24,7 +26,14 @@ impl<'a> BitReader<'a> {
             byte_pos: 0,
             bit_pos: 0,
             zero_run: 0,
+            removed: 0,
         }
+    }
+
+    /// How many bits of the RBSP have been read: the payload without its
+    /// emulation prevention bytes.
+    pub fn position(&self) -> usize {
+        8 * (self.byte_pos - self.removed) + self.bit_pos as usize
     }
 
     /// Read a single bit.
@@ -37,6 +46,7 @@ impl<'a> BitReader<'a> {
                 && self.data[self.byte_pos] == 0x03
             {
                 self.byte_pos += 1;
+                self.removed += 1;
                 self.zero_run = 0;
             }
             if self.byte_pos >= self.data.len() {

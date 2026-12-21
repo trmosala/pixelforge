@@ -1,0 +1,312 @@
+//! The CPU half of a hybrid H.264 decoder, for the profiles no Vulkan Video device takes:
+//! High 10, High 4:2:2 and High 4:4:4 Predictive. The CPU decodes the entropy (CABAC and
+//! CAVLC) and the GPU reconstructs the picture from the symbols this module writes. The
+//! GPU half is not here yet.
+//!
+//! [`EntropyDecoder`] reads parameter sets and slice headers on the caller's thread and
+//! parses slices on a pool of its own, one task a slice, so the slices of one picture and
+//! whole pictures are parsed side by side. Pictures come back in the order they went in.
+//!
+//! Frame macroblocks only, in I, P and B slices. Fields, macroblock adaptive frames,
+//! separate colour planes, slice groups, data partitioning, redundant pictures and SP and
+//! SI slices are refused.
+//!
+//! The module is public for this crate's own tests and tools. Its names and the layout of
+//! the symbols change with the decoder built on them.
+
+mod pool;
+mod slice;
+mod spec_tables;
+mod tables;
+
+pub use slice::{LEVEL_SHIFT, Macroblock, MacroblockKind, SliceSymbols};
+
+use super::parser::{self, NalType, NalUnit, Pps, SliceType, Sps};
+use crate::error::{PixelForgeError, Result};
+use pool::Pool;
+use slice::{Kind, SliceInfo};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroUsize,
+};
+
+fn invalid(message: impl Into<String>) -> PixelForgeError {
+    PixelForgeError::InvalidInput(message.into())
+}
+fn unsupported(message: &str) -> PixelForgeError {
+    PixelForgeError::Unsupported(format!("H.264 hybrid decoder: {message}"))
+}
+
+/// The coded pictures of an Annex B stream, each with the parameter sets before it.
+pub fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+    let starts = super::picture_starts(stream);
+    let ends = starts.iter().skip(1).copied().chain([stream.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&a, b)| &stream[a..b])
+        .collect()
+}
+
+/// The symbols of one picture.
+#[derive(Debug)]
+pub struct Picture {
+    /// An IDR picture.
+    pub key: bool,
+    pub cabac: bool,
+    /// In macroblocks.
+    pub width: u32,
+    pub height: u32,
+    /// In macroblock order. Between them they hold every macroblock once.
+    pub slices: Vec<SliceSymbols>,
+}
+
+impl Picture {
+    /// Of a checked decoder: the hash over every slice's, and the symbols of all of them.
+    pub fn checksum(&self) -> (u32, u64) {
+        self.slices.iter().fold((0, 0), |(hash, symbols), slice| {
+            let hash: u32 = hash;
+            (
+                hash.rotate_left(1) ^ slice.checksum,
+                symbols + slice.symbols,
+            )
+        })
+    }
+}
+
+/// Parameter sets, kept from one picture to the next.
+#[derive(Default)]
+struct Headers {
+    sps: HashMap<u8, Sps>,
+    pps: HashMap<u8, Pps>,
+}
+
+/// Decodes the entropy of whole pictures on a pool of threads.
+pub struct EntropyDecoder {
+    headers: Headers,
+    pool: Pool,
+    pending: VecDeque<(Picture, pool::Ticket)>,
+}
+
+impl EntropyDecoder {
+    /// `checked` also counts and hashes the syntax elements of every slice, to compare
+    /// them with another parser's. It makes parsing slower.
+    pub fn new(threads: NonZeroUsize, checked: bool) -> Result<Self> {
+        Ok(Self {
+            headers: Headers::default(),
+            pool: Pool::new(threads, checked)?,
+            pending: VecDeque::new(),
+        })
+    }
+
+    /// Queue one coded picture, an Annex B access unit with any parameter sets before it.
+    /// Never waits for a parse. Every picture queued holds memory for its symbols, so the
+    /// caller bounds how many are [`pending`](Self::pending). After an error the picture is
+    /// not queued and the ones before it are unharmed.
+    pub fn submit(&mut self, access_unit: &[u8]) -> Result<()> {
+        let mut slices: Vec<(SliceInfo, &[u8])> = Vec::new();
+        let mut key = false;
+        for nal in parser::iter_nal_units(access_unit) {
+            match nal.nal_type {
+                NalType::Sps => {
+                    let sps = parser::parse_sps(nal.payload())?;
+                    self.headers.sps.insert(sps.sps_id, sps);
+                }
+                NalType::Pps => {
+                    let sps = &self.headers.sps;
+                    let chroma = |id| sps.get(&id).map(|sps| sps.chroma_format_idc);
+                    let pps = parser::parse_pps(nal.payload(), chroma)?;
+                    self.headers.pps.insert(pps.pps_id, pps);
+                }
+                NalType::Slice | NalType::IdrSlice => {
+                    key |= nal.nal_type == NalType::IdrSlice;
+                    let info = self.headers.slice(&nal)?;
+                    if let Some((first, _)) = slices.first()
+                        && (
+                            first.width,
+                            first.size,
+                            first.chroma,
+                            first.bit_depth,
+                            first.cabac,
+                        ) != (
+                            info.width,
+                            info.size,
+                            info.chroma,
+                            info.bit_depth,
+                            info.cabac,
+                        )
+                    {
+                        return Err(invalid(
+                            "H.264 picture: its slices disagree on size, format or entropy coder",
+                        ));
+                    }
+                    slices.push((info, nal.payload()));
+                }
+                NalType::Other(2..=4) => return Err(unsupported("data partitioning")),
+                _ => {}
+            }
+        }
+        let Some((first, _)) = slices.first() else {
+            return Err(invalid("H.264 access unit without a slice"));
+        };
+        let picture = Picture {
+            key,
+            cabac: first.cabac,
+            width: first.width as u32,
+            height: (first.size / first.width) as u32,
+            slices: Vec::new(),
+        };
+        self.pending.push_back((picture, self.pool.submit(slices)));
+        Ok(())
+    }
+
+    /// Pictures queued and not received.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Wait for the oldest queued picture. None when nothing is queued.
+    pub fn receive(&mut self) -> Option<Result<Picture>> {
+        let (mut picture, ticket) = self.pending.pop_front()?;
+        Some(ticket.wait().and_then(|slices| {
+            let mut address = 0;
+            for slice in &slices {
+                if slice.first_macroblock != address {
+                    return Err(invalid(format!(
+                        "H.264 picture: a slice starts at macroblock {} after {address} macroblocks",
+                        slice.first_macroblock
+                    )));
+                }
+                address += slice.macroblocks.len() as u32;
+            }
+            let size = picture.width * picture.height;
+            if address != size {
+                return Err(invalid(format!(
+                    "H.264 picture: its slices hold {address} macroblocks, not {size}"
+                )));
+            }
+            picture.slices = slices;
+            Ok(picture)
+        }))
+    }
+
+    /// Hand a picture's memory back for later ones.
+    pub fn recycle(&mut self, picture: Picture) {
+        self.pool.recycle(picture.slices);
+    }
+
+    /// Drop every queued picture, as for a seek: tasks that have not started are dropped,
+    /// and a running one stops at its next macroblock row. Waits for those. Parameter sets
+    /// are kept.
+    pub fn reset(&mut self) {
+        self.pool.cancel();
+        for (_, ticket) in self.pending.drain(..) {
+            // Whatever it holds was superseded, an error as well.
+            let _ = ticket.wait();
+        }
+    }
+}
+
+impl Headers {
+    /// The parameter sets a slice names: pic_parameter_set_id is its third element.
+    fn parameters(&self, payload: &[u8]) -> Result<(&Pps, &Sps)> {
+        let mut r = crate::decoder::bitreader::BitReader::new(payload);
+        let (_first_mb, _slice_type, id) = (r.ue()?, r.ue()?, r.ue()?);
+        let pps = u8::try_from(id).ok().and_then(|id| self.pps.get(&id));
+        let pps = pps.ok_or_else(|| {
+            invalid(format!(
+                "H.264 slice names picture parameter set {id}, which was not sent"
+            ))
+        })?;
+        let sps = self.sps.get(&pps.sps_id).ok_or_else(|| {
+            invalid("H.264 picture parameter set names a sequence parameter set that was not sent")
+        })?;
+        Ok((pps, sps))
+    }
+
+    fn slice(&self, nal: &NalUnit) -> Result<SliceInfo> {
+        let (pps, sps) = self.parameters(nal.payload())?;
+        if !sps.frame_mbs_only_flag {
+            return Err(unsupported("field and macroblock adaptive frame coding"));
+        }
+        if sps.separate_colour_plane_flag {
+            return Err(unsupported("separate colour planes"));
+        }
+        if pps.redundant_pic_cnt_present_flag {
+            return Err(unsupported("redundant pictures"));
+        }
+        let (header, mut r, active) = parser::parse_slice_header_reader(nal, sps, pps)?;
+        let kind = match header.slice_type {
+            SliceType::P => Kind::P,
+            SliceType::B => Kind::B,
+            SliceType::I => Kind::I,
+            SliceType::Sp | SliceType::Si => return Err(unsupported("SP and SI slices")),
+        };
+        // The rest of slice_header( ), 7.3.3.
+        let cabac = pps.entropy_coding_mode_flag;
+        let mut context_variant = 0;
+        if cabac && kind != Kind::I {
+            context_variant = 1 + r.ue()? as usize;
+            if context_variant > 3 {
+                return Err(invalid("H.264 slice header: cabac_init_idc above 2"));
+            }
+        }
+        let bit_depth =
+            [sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8].map(|d| 8 + u32::from(d));
+        let qp = i64::from(r.se()?) + 26 + i64::from(pps.pic_init_qp_minus26);
+        if qp > 51 || qp < -6 * (i64::from(bit_depth[0]) - 8) {
+            return Err(invalid("H.264 slice header: the quantizer is out of range"));
+        }
+        let chroma_qp_offset = [
+            pps.chroma_qp_index_offset,
+            pps.second_chroma_qp_index_offset,
+        ]
+        .map(i32::from);
+        if chroma_qp_offset.iter().any(|o| !(-12..=12).contains(o)) {
+            return Err(invalid(
+                "H.264 picture parameter set: a chroma quantizer offset is out of range",
+            ));
+        }
+        if pps.deblocking_filter_control_present_flag && r.ue()? != 1 {
+            let (_alpha, _beta) = (r.se()?, r.se()?);
+        }
+        // cabac_alignment_one_bit
+        let start_bit = match cabac {
+            true => r.position().next_multiple_of(8),
+            false => r.position(),
+        };
+        // The largest frame of any level is 139,264 macroblocks, and at most 1,055 on a side
+        // (Table A-1 and A.3.1, level 6.2). An unchecked size would overflow, or reserve
+        // memory for a picture no stream can have.
+        let width = sps.pic_width_in_mbs_minus1.saturating_add(1);
+        let height = sps.pic_height_in_map_units_minus1.saturating_add(1);
+        if width.max(height) > 1055 || width * height > 139_264 {
+            return Err(invalid(
+                "H.264 sequence parameter set: the picture is larger than any level allows",
+            ));
+        }
+        let size = width * height;
+        if header.first_mb_in_slice >= size {
+            return Err(invalid(
+                "H.264 slice header: first_mb_in_slice is outside the picture",
+            ));
+        }
+        Ok(SliceInfo {
+            cabac,
+            kind,
+            transform_8x8: pps.transform_8x8_mode_flag,
+            direct_8x8_inference: sps.direct_8x8_inference_flag,
+            constrained_intra_pred: pps.constrained_intra_pred_flag,
+            chroma: sps.chroma_format_idc.into(),
+            bit_depth,
+            first: header.first_mb_in_slice as usize,
+            width: width as usize,
+            size: size as usize,
+            reference_count: active.map(|minus1| minus1 + 1),
+            qp: qp as i32,
+            chroma_qp_offset,
+            context_variant,
+            start_bit,
+        })
+    }
+}
