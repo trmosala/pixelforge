@@ -13,7 +13,7 @@ use std::{collections::VecDeque, num::NonZeroUsize};
 /// low bits. Ownership, layouts and queue synchronization are those of [`ProResFrame`].
 pub type HybridFrame = ProResFrame;
 
-/// H.264 at 4:2:0, 4:2:2 and 4:4:4 with 8 to 14 bits, entropy on the CPU and reconstruction
+/// H.264 at 4:2:0, 4:2:2 and 4:4:4 with 8 or 10 bits, entropy on the CPU and reconstruction
 /// with Vulkan compute.
 ///
 /// So far it takes pictures of I slices only, without the deblocking filter: what FFmpeg
@@ -148,8 +148,8 @@ fn admit(format: &Format, intra: bool) -> Result<()> {
     if format.bypass {
         return Err(unsupported("lossless transform bypass"));
     }
-    if format.bit_depth[0] != format.bit_depth[1] {
-        return Err(unsupported("luma and chroma of different depths"));
+    if !matches!(format.bit_depth, [8, 8] | [10, 10]) {
+        return Err(unsupported("samples of other than 8 or 10 bits"));
     }
     if format.visible.0 == 0 || format.visible.1 == 0 {
         return Err(invalid("H.264 cropping rectangle leaves no picture"));

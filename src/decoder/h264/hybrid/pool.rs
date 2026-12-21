@@ -110,7 +110,9 @@ impl Ticket {
     /// that has one.
     pub(super) fn wait(self) -> Result<Vec<SliceSymbols>> {
         let mut replies = self.received;
-        replies.extend(self.replies.iter());
+        // Not until the senders are gone: a worker drops its own some time after it replies.
+        let missing = self.slices - replies.len();
+        replies.extend(self.replies.iter().take(missing));
         replies.sort_by_key(|(index, _)| *index);
         let received = replies.len();
         let slices = replies.into_iter().map(|(_, slice)| slice);

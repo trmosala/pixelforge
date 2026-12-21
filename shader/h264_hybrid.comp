@@ -451,15 +451,19 @@ void main() {
 
 #else
 
+uvec4 visible(uint c, uvec2 to) {
+    uvec2 from = to + pc.crop * blockSize(c) / 16;
+    uint word = samples[wordOf(c, from)];
+    return uvec4((from.x & 1) != 0 ? word >> 16 : word & 0xffff);
+}
+
 void main() {
     uvec2 to = gl_GlobalInvocationID.xy;
-    for (uint c = 0; c < 3; ++c) {
-        uvec2 extent = uvec2(imageSize(planes[c]));
-        if (to.x >= extent.x || to.y >= extent.y) continue;
-        uvec2 from = to + pc.crop * blockSize(c) / 16;
-        uint word = samples[wordOf(c, from)];
-        uint value = (from.x & 1) != 0 ? word >> 16 : word & 0xffff;
-        imageStore(planes[c], ivec2(to), uvec4(value));
+    // Constant indices: a device need not index storage images dynamically.
+    if (all(lessThan(to, uvec2(imageSize(planes[0]))))) imageStore(planes[0], ivec2(to), visible(0, to));
+    if (all(lessThan(to, uvec2(imageSize(planes[1]))))) {
+        imageStore(planes[1], ivec2(to), visible(1, to));
+        imageStore(planes[2], ivec2(to), visible(2, to));
     }
 }
 

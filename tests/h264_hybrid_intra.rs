@@ -35,11 +35,11 @@ fn ffmpeg(args: &[&str]) -> TestResult<Vec<u8>> {
 /// layout and depth under both entropy coders, both transforms, flat, JVT and lopsided
 /// scaling matrices, unequal chroma quantizers up to both ends, several slices, sizes that
 /// are cropped, and `pcm` pictures whose noisy left half x264 codes as I_PCM.
-const STREAMS: [(&str, &str, &str, &str, &str); 13] = [
+const STREAMS: [(&str, &str, &str, &str, &str); 15] = [
     ("420-10-cabac", "322x202:12", "yuv420p10le", "20", ""),
     ("420-10-cavlc", "322x202:12", "yuv420p10le", "26", "cabac=0"),
     (
-        "420-10-16x16",
+        "420-10-16x16-filtered",
         "320x240:0",
         "yuv420p10le",
         "40",
@@ -61,7 +61,7 @@ const STREAMS: [(&str, &str, &str, &str, &str); 13] = [
         "cqm=jvt:chroma-qp-offset=5",
     ),
     (
-        "422-10-high-qp",
+        "422-10-high-qp-filtered",
         "320x240:0",
         "yuv422p10le",
         "46",
@@ -90,7 +90,9 @@ const STREAMS: [(&str, &str, &str, &str, &str); 13] = [
         "slices=5:cqm=jvt",
     ),
     ("444-8-pcm", "96x64:100", "yuv444p", "6", "psy=0"),
+    ("444-8-cavlc", "176x144:6", "yuv444p", "26", "cabac=0"),
     ("420-8-cabac", "176x144:6", "yuv420p", "24", ""),
+    ("420-8-cavlc", "176x144:6", "yuv420p", "24", "cabac=0"),
 ];
 
 #[test]
@@ -110,9 +112,9 @@ fn matches_ffmpeg_without_its_deblocking_filter() -> TestResult {
             ),
             false => format!("testsrc2=s={size}:r=30,noise=alls={noise}:allf=t,format={format}"),
         };
-        // Half of the streams have the filter on, which FFmpeg then skips.
-        let filter = if name.contains("-8-") { "0" } else { "1" };
-        let params = format!("keyint=1:no-deblock={filter}:{params}");
+        // Of a stream with the filter on, FFmpeg skips it.
+        let off = u8::from(!name.ends_with("filtered"));
+        let params = format!("keyint=1:no-deblock={off}:{params}");
         ffmpeg(&[
             "-f",
             "lavfi",
