@@ -82,22 +82,17 @@ void mix(uint v) { sum = ((sum << 5) | (sum >> 27)) ^ v; }
 // ---- bytes and bits ----
 
 uint nextByte() {
-    if (rdPos >= rdEnd) return 0u;
-    if ((rdPos & 3u) == 0u) rdWord = words[rdPos >> 2];
-    uint b = rdWord & 0xffu;
-    rdWord >>= 8;
-    ++rdPos;
-    if (rdZeros >= 2u && b == 3u) {
-        // emulation_prevention_three_byte (7.3.1.1)
-        rdZeros = 0u;
-        if (rdPos >= rdEnd) return 0u;
+    while (rdPos < rdEnd) {
         if ((rdPos & 3u) == 0u) rdWord = words[rdPos >> 2];
-        b = rdWord & 0xffu;
+        uint b = rdWord & 0xffu;
         rdWord >>= 8;
         ++rdPos;
+        bool kept = rdZeros < 2u || b != 3u;
+        rdZeros = (b == 0u) ? rdZeros + 1u : 0u;
+        // Else emulation_prevention_three_byte (7.3.1.1).
+        if (kept) return b;
     }
-    rdZeros = (b == 0u) ? rdZeros + 1u : 0u;
-    return b;
+    return 0u;
 }
 // 1 <= n <= 16.
 uint readBits(uint n) {
@@ -223,11 +218,23 @@ void loadContexts(uint at) {
 
 // ---- residual_coding, 7.3.8.11 ----
 
-// coeff_abs_level_remaining, 9.3.3.11
+// coeff_abs_level_remaining, 9.3.3.11: the next sixteen bypass bins at once hold the prefix
+// and, nearly always, the suffix.
 uint remaining(uint rice) {
-    uint prefix = bypassOnes(20u);
-    if (prefix < 4u) return (prefix << rice) + bypass(rice);
-    uint n = prefix - 3u;
+    if (cSh < 16u) cabacRefill();
+    uint v = cVal / (cRange << (cSh - 16u));
+    uint prefix = (v >= 0xffffu) ? 16u : uint(15 - findMSB(v ^ 0xffffu));
+    uint n = (prefix < 4u) ? rice : prefix - 3u + rice, taken = prefix + 1u + n;
+    uint base = (prefix < 4u) ? prefix << rice : ((1u << (prefix - 3u)) + 2u) << rice;
+    if (taken <= 16u) {
+        bins += taken;
+        cSh -= taken;
+        v >>= 16u - taken;
+        cVal -= v * (cRange << cSh);
+        return base + (v & ((1u << n) - 1u));
+    }
+    prefix = bypassOnes(20u);
+    n = prefix - 3u;
     if (n + rice > 16u) { fail(E_RANGE); return 0u; }
     return (((1u << n) + 2u) << rice) + bypass(n + rice);
 }
@@ -367,11 +374,6 @@ void chromaQpOffset() {
     if (v != 0u) while (v <= most && decodeBin(C_CHROMA_QP_IDX) != 0u) ++v;
     mix(v);
 }
-// The chroma blocks of one component: one, or two on top of each other in 4:2:2.
-void residualChroma(uint x0, uint y0, uint log2Size, uint c, uint cbf, uint scan) {
-    if ((cbf & 1u) != 0u) residual(x0, y0, log2Size, c, scan);
-    if ((cbf & 2u) != 0u) residual(x0, y0 + (1u << log2Size), log2Size, c, scan);
-}
 void transformTree(bool interSplit) {
     uint split4 = (cuIntra != 0u && cuMode[1] != 255u) ? 1u : 0u;
     uint maxDepth = (cuIntra != 0u) ? sDepthIntra + split4 : sDepthInter;
@@ -417,19 +419,29 @@ void transformTree(bool interSplit) {
                 if ((luma | cb | cr) != 0u) {
                     qpDelta();
                     if ((cb | cr) != 0u && cuBypass == 0u) chromaQpOffset();
-                    if (luma != 0u) {
-                        uint part = (split4 == 0u) ? 0u : z >> (2u * (cuLog2 - 3u));
-                        residual(x0, y0, log2Size, 0u, (cuIntra != 0u && log2Size <= 3u) ? scanOf(cuMode[part]) : 0u);
-                    }
-                    uint size = max(2u, log2Size - 1u);
-                    uint scan = (cuIntra != 0u && size == 2u) ? scanOf(cuChroma) : 0u;
-                    if (log2Size > 2u) {
-                        residualChroma(x0, y0, size, 1u, cb, scan);
-                        residualChroma(x0, y0, size, 2u, cr, scan);
-                    } else if ((z & 3u) == 3u) {
+                    // Luma, then the one or two blocks of Cb and of Cr, a bit each. One call:
+                    // the driver inlines every one, and copies of `residual` that take turns
+                    // do not stay in the instruction cache.
+                    uint todo = luma | (cb << 1) | (cr << 3), size = max(2u, log2Size - 1u);
+                    uint part = (split4 == 0u) ? 0u : z >> (2u * (cuLog2 - 3u)), back = 0u;
+                    if (log2Size == 2u) {
                         // Four 4x4 luma blocks share the chroma of their parent.
-                        residualChroma(x0 - 4u, y0 - 4u, size, 1u, cb, scan);
-                        residualChroma(x0 - 4u, y0 - 4u, size, 2u, cr, scan);
+                        back = 4u;
+                        if ((z & 3u) != 3u) todo &= 1u;
+                    }
+                    while (todo != 0u) {
+                        uint b = uint(findLSB(todo)), c = (b + 1u) >> 1, n = (c == 0u) ? log2Size : size;
+                        todo &= todo - 1u;
+                        uint mode = (c == 0u) ? cuMode[part] : cuChroma;
+                        uint scan = (cuIntra != 0u && n <= ((c == 0u) ? 3u : 2u)) ? scanOf(mode) : 0u;
+                        uint x = x0, y = y0;
+                        if (c != 0u) {
+                            x -= back;
+                            y -= back;
+                            // The second block of 4:2:2 is below the first.
+                            if ((b & 1u) == 0u) y += 1u << n;
+                        }
+                        residual(x, y, n, c, scan);
                     }
                 }
                 z += 1u << (2u * (log2Size - 2u));

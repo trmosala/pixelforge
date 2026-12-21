@@ -36,8 +36,10 @@ const SLICE_HEADER: usize = 4;
 const RESULT_WORDS: usize = 5;
 const SAVE_WORDS: usize = 100;
 /// How many times a row looks again for the unit above it before it leaves the rest to the
-/// next dispatch.
-const LOOKS: u32 = 20_000;
+/// next dispatch. Too few and the rows run one after another: the top row does its whole
+/// length in the dispatch in which the others give up. On an RTX 4080 SUPER 4K rows run side
+/// by side from this many, and more changes nothing.
+const LOOKS: u32 = 1_000_000;
 
 fn invalid(message: impl fmt::Display) -> PixelForgeError {
     PixelForgeError::InvalidInput(format!("H.265 slice data: {message}"))
