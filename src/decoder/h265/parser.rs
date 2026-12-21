@@ -291,6 +291,12 @@ impl<'a> Reader<'a> {
         self.position
     }
 
+    /// Where the next bit is: its byte in the payload and its bit in that byte.
+    pub fn byte_position(&self) -> (usize, u32) {
+        let (byte, bit, _) = self.inner.position();
+        (byte, bit)
+    }
+
     pub fn bit(&mut self) -> Result<u32> {
         let bit = self.inner.bit()?;
         self.position += 1;

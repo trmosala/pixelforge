@@ -19,14 +19,10 @@ use crate::{
     VideoContext,
     decoder::{
         bitreader::BitReader,
-        prores::{
-            commands::Commands,
-            resources::{Buffer, Upload},
-        },
+        entropy::{self, Gpu, Job},
     },
     error::{PixelForgeError, Result},
 };
-use ash::vk;
 use std::collections::HashMap;
 
 /// Words of a slice record, of the header before the records, of a result and of the
@@ -69,6 +65,17 @@ pub struct ParsedPicture {
     pub checksum: u32,
 }
 
+/// The line that `tools/entropy_host.cpp` prints of the picture.
+impl std::fmt::Display for ParsedPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} {:08x} {}",
+            self.slices, self.macroblocks, self.checksum, self.symbols
+        )
+    }
+}
+
 /// One submission: the slice bytes, a record per slice and what to expect of each.
 pub struct Batch {
     bytes: Vec<u8>,
@@ -80,26 +87,15 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// The buffers as `tools/h264_entropy_host.cpp` reads them: the lengths of the tables,
+    /// The buffers as `tools/entropy_host.cpp` reads them: the lengths of the tables,
     /// the records, the slice bytes and the scratch in words, then the first three.
     pub fn host_image(&self) -> Vec<u32> {
-        let tables = tables::build();
-        let words = self.bytes.chunks(4).map(|c| {
-            let mut word = [0; 4];
-            word[..c.len()].copy_from_slice(c);
-            u32::from_le_bytes(word)
-        });
-        let lengths = [
-            tables.len(),
-            self.records.len(),
-            self.bytes.len().div_ceil(4),
+        entropy::host_image(
+            &tables::build(),
+            &self.records,
+            &self.bytes,
             self.scratch_words,
-        ];
-        let mut image: Vec<u32> = lengths.iter().map(|&l| l as u32).collect();
-        image.extend(tables);
-        image.extend(&self.records);
-        image.extend(words);
-        image
+        )
     }
 
     fn slices(&self) -> usize {
@@ -346,7 +342,12 @@ impl EntropyParser {
     pub fn new(context: VideoContext) -> Result<Self> {
         Ok(Self {
             headers: Headers::default(),
-            gpu: Gpu::new(context)?,
+            gpu: Gpu::new(
+                context,
+                include_bytes!("../../../../shader/h264_entropy.spv"),
+                tables::build(),
+                RESULT_WORDS,
+            )?,
             pending: None,
         })
     }
@@ -360,7 +361,13 @@ impl EntropyParser {
             ));
         }
         let batch = self.headers.prepare(pictures)?;
-        self.gpu.submit(&batch)?;
+        self.gpu.submit(&Job {
+            bytes: &batch.bytes,
+            records: &batch.records,
+            slices: batch.slices(),
+            scratch_words: batch.scratch_words,
+            wavefront: None,
+        })?;
         self.pending = Some(batch);
         Ok(())
     }
@@ -372,7 +379,7 @@ impl EntropyParser {
             return Err(invalid("no H.264 entropy batch is pending"));
         };
         // Keep the batch on a host wait failure. A later receive can retry.
-        self.gpu.commands.wait()?;
+        self.gpu.wait()?;
         let results = self.gpu.results(batch.slices())?;
         let batch = self.pending.take().expect("checked above");
         batch.check(&results)
@@ -383,251 +390,11 @@ impl Drop for EntropyParser {
     fn drop(&mut self) {
         // The command buffer and its buffers must outlive the submission.
         if self.pending.is_some()
-            && !matches!(
-                self.gpu.commands.wait(),
-                Ok(()) | Err(PixelForgeError::DeviceLost)
-            )
+            && !matches!(self.gpu.wait(), Ok(()) | Err(PixelForgeError::DeviceLost))
         {
             tracing::error!(
                 "an H.264 entropy batch did not complete; the device will wait on destruction"
             );
-        }
-    }
-}
-
-struct Gpu {
-    commands: Commands,
-    descriptors: vk::DescriptorPool,
-    set_layout: vk::DescriptorSetLayout,
-    set: vk::DescriptorSet,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    tables: Vec<u32>,
-    upload: Option<Upload>,
-    bytes: Option<Buffer>,
-    /// The tables, then the slice records.
-    metadata: Option<Buffer>,
-    scratch: Option<Buffer>,
-    /// The shader's results and their host copy, of one size.
-    results: Option<(Buffer, Buffer, usize)>,
-}
-
-impl Gpu {
-    fn new(ctx: VideoContext) -> Result<Self> {
-        let mut gpu = Self {
-            commands: Commands::new(&ctx, ctx.compute_queue_family(), ctx.compute_queue())?,
-            descriptors: vk::DescriptorPool::null(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            set: vk::DescriptorSet::null(),
-            layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
-            tables: tables::build(),
-            upload: None,
-            bytes: None,
-            metadata: None,
-            scratch: None,
-            results: None,
-        };
-        let d = ctx.device();
-        let buffer = vk::DescriptorType::STORAGE_BUFFER;
-        // Slice bytes, tables, slice records, results and scratch.
-        let bindings: Vec<_> = (0..5)
-            .map(|binding| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(binding)
-                    .descriptor_type(buffer)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            })
-            .collect();
-        let words: Vec<_> = include_bytes!("../../../../shader/h264_entropy.spv")
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect();
-        // A failure below drops `gpu`, which destroys what was created so far.
-        unsafe {
-            gpu.set_layout = d
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                    None,
-                )
-                .map_err(PixelForgeError::vk("vkCreateDescriptorSetLayout"))?;
-            let sizes = [vk::DescriptorPoolSize {
-                ty: buffer,
-                descriptor_count: 5,
-            }];
-            gpu.descriptors = d
-                .create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
-                        .pool_sizes(&sizes),
-                    None,
-                )
-                .map_err(PixelForgeError::vk("vkCreateDescriptorPool"))?;
-            let layouts = [gpu.set_layout];
-            gpu.set = d
-                .allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(gpu.descriptors)
-                        .set_layouts(&layouts),
-                )
-                .map_err(PixelForgeError::vk("vkAllocateDescriptorSets"))?[0];
-            gpu.layout = d
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
-                    None,
-                )
-                .map_err(PixelForgeError::vk("vkCreatePipelineLayout"))?;
-            let module = d
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                .map_err(PixelForgeError::vk("vkCreateShaderModule"))?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(gpu.layout);
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
-            d.destroy_shader_module(module, None);
-            gpu.pipeline = result.map_err(|(partial, e)| {
-                for handle in partial {
-                    d.destroy_pipeline(handle, None);
-                }
-                PixelForgeError::vulkan("vkCreateComputePipelines", e)
-            })?[0];
-        }
-        Ok(gpu)
-    }
-
-    fn submit(&mut self, batch: &Batch) -> Result<()> {
-        let ctx = &self.commands.ctx;
-        let limits = ctx.device_properties().limits;
-        let slices = batch.slices();
-        let byte_words = batch.bytes.len() / 4;
-        let metadata: Vec<u32> = self.tables.iter().chain(&batch.records).copied().collect();
-        // Never an empty buffer: a picture of skipped macroblocks still has its row.
-        let scratch_words = batch.scratch_words.max(1);
-        let result_words = RESULT_WORDS * slices;
-        if slices as u32 > limits.max_compute_work_group_count[0]
-            || 4 * byte_words.max(metadata.len()).max(scratch_words)
-                > limits.max_storage_buffer_range as usize
-            || !(4 * self.tables.len() as u64)
-                .is_multiple_of(limits.min_storage_buffer_offset_alignment)
-        {
-            return Err(PixelForgeError::NoSuitableDevice(
-                "H.264 entropy batch exceeds device limits".into(),
-            ));
-        }
-        let upload = Upload::reserve(&mut self.upload, ctx, byte_words + metadata.len())?;
-        let bytes = Buffer::reserve(&mut self.bytes, ctx, byte_words)?;
-        let records = Buffer::reserve(&mut self.metadata, ctx, metadata.len())?;
-        let scratch = Buffer::reserve(&mut self.scratch, ctx, scratch_words)?;
-        if self.results.as_ref().is_none_or(|r| r.2 < result_words) {
-            let words = result_words.next_multiple_of(1024);
-            let device = Buffer::storage(ctx, words, vk::BufferUsageFlags::TRANSFER_SRC)?;
-            self.results = Some((device, Buffer::readback(ctx, words)?, words));
-        }
-        let (results, host, _) = self.results.as_ref().expect("allocated above");
-        self.commands.begin()?;
-        let d = ctx.device();
-        let cmd = self.commands.cmd;
-        upload.stage(cmd, &batch.bytes, &metadata, bytes, records);
-        let table_bytes = 4 * self.tables.len() as u64;
-        let ranges = [
-            (bytes.handle, 0, 4 * byte_words as u64),
-            (records.handle, 0, table_bytes),
-            (records.handle, table_bytes, 4 * batch.records.len() as u64),
-            (results.handle, 0, 4 * result_words as u64),
-            (scratch.handle, 0, 4 * scratch_words as u64),
-        ]
-        .map(|(buffer, offset, range)| {
-            [vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(offset)
-                .range(range)]
-        });
-        let writes: Vec<_> = ranges
-            .iter()
-            .enumerate()
-            .map(|(binding, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(binding as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info)
-            })
-            .collect();
-        let stage = vk::PipelineStageFlags::COMPUTE_SHADER;
-        let barrier = |from, to, src, dst| {
-            let memory = [vk::MemoryBarrier::default()
-                .src_access_mask(src)
-                .dst_access_mask(dst)];
-            unsafe {
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    from,
-                    to,
-                    vk::DependencyFlags::empty(),
-                    &memory,
-                    &[],
-                    &[],
-                )
-            }
-        };
-        let transfer = vk::PipelineStageFlags::TRANSFER;
-        let shader = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
-        unsafe {
-            d.update_descriptor_sets(&writes, &[]);
-            barrier(transfer, stage, vk::AccessFlags::TRANSFER_WRITE, shader);
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.layout,
-                0,
-                &[self.set],
-                &[],
-            );
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            d.cmd_dispatch(cmd, slices as u32, 1, 1);
-            barrier(
-                stage,
-                transfer,
-                vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-            );
-            results.copy_to(cmd, host);
-            barrier(
-                transfer,
-                vk::PipelineStageFlags::HOST,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::HOST_READ,
-            );
-        }
-        self.commands.submit(None)?;
-        Ok(())
-    }
-
-    /// The caller has completed the fence before reading the results.
-    fn results(&self, slices: usize) -> Result<Vec<u32>> {
-        let (_, host, _) = self.results.as_ref().expect("a batch was submitted");
-        host.mapped(|ptr| {
-            unsafe { std::slice::from_raw_parts(ptr, RESULT_WORDS * slices) }.to_vec()
-        })
-    }
-}
-
-impl Drop for Gpu {
-    fn drop(&mut self) {
-        unsafe {
-            let d = self.commands.ctx.device();
-            d.destroy_pipeline(self.pipeline, None);
-            d.destroy_pipeline_layout(self.layout, None);
-            d.destroy_descriptor_pool(self.descriptors, None);
-            d.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }

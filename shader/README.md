@@ -1,6 +1,6 @@
 # PixelForge Shaders
 
-Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding, and for parsing H.264 slice data.
+Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding, and for parsing H.264 and H.265 slice data.
 
 ## Shaders
 
@@ -42,9 +42,28 @@ cargo test --test h264_entropy -- --ignored --nocapture
 ```
 
 The shader is written in the subset of GLSL that is also C++, and
-`tools/h264_entropy_host.cpp` runs the same text on the CPU, a slice at a time, on
+`tools/entropy_host.cpp` runs the same text on the CPU, a slice at a time, on
 the buffers `h264_entropy --dump` writes. It prints the lines of
 `h264_entropy --pictures`, so the two can be compared.
+
+**h265_entropy.comp** — the same for H.265 (Rec. ITU-T H.265 clauses 7.3.8 and 9.3).
+One invocation parses one substream: a slice, a tile, or a row of coding tree blocks
+under wavefront parallel processing. A row needs the contexts the row above has after
+its second block, and the split depths and skip flags above it. Each block publishes a
+word when it is parsed. A row that finds the word above it missing looks again for a
+bounded number of times, then saves its state and ends, and the next of the batch's
+dispatches goes on from there: the parse does not depend on the device running the rows
+at the same time. 4:0:0, 4:2:0 and 4:2:2 at any depth; the host
+(`decoder::h265_entropy`) refuses 4:4:4, most tools of the Range Extensions, later
+extensions, and dependent slice segments that start inside a row or tile.
+`--pictures` ends each line with a sum over the coefficients that does not depend on
+their order, to compare with another decoder's. Its tables come from
+`scripts/h265_entropy_tables.py`.
+
+```bash
+cargo run --release -p pixelforge-tools --bin h265_entropy -- clip.265
+cargo test --test h265_entropy -- --ignored --nocapture
+```
 
 ```bash
 ffmpeg -i clip.mov -map 0:v:0 -c:v copy -f data frames.dnx
@@ -89,7 +108,7 @@ version a Vulkan 1.1 device must accept: pixelforge also runs on a device the
 caller created, which can be 1.1. The `.spv` files are included in source via
 `include_bytes!`, so rerun this after editing a `.comp` and commit the result.
 
-`h264_entropy.spv` is compiled without `-O`. The optimizer inlines every call, the
+`h264_entropy.spv` and `h265_entropy.spv` are compiled without `-O`. For the first, the optimizer inlines every call, the
 module grows from 100 KB to 4 MB, and on NVIDIA 620.73.04 it runs no faster. That
 driver takes about two minutes to build the pipeline the first time it sees the
 shader, with or without `-O`, and reads it from its cache after that.

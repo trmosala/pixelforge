@@ -64,6 +64,7 @@ pub(crate) mod bitreader;
 pub(crate) mod common;
 /// The decode flow every codec shares.
 pub(crate) mod driver;
+pub(crate) mod entropy;
 /// Frame ownership: pool images, DPB slot pins, display-order reordering.
 pub(crate) mod frames;
 /// H.264 decoding.
@@ -763,4 +764,5 @@ pub mod prores;
 
 pub use describe::{StreamDescription, describe_stream};
 pub use h264::entropy as h264_entropy;
+pub use h265::entropy as h265_entropy;
 pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};

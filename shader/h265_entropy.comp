@@ -1,0 +1,858 @@
+#version 450
+// H.265 slice segment data parsing: Rec. ITU-T H.265 (V10, 07/2024) clauses 7.3.8 and 9.3,
+// for I, P and B slices of 4:0:0, 4:2:0 and 4:2:2 pictures without the tools of the Range
+// Extensions but the one the 4:2:2 profiles have, cu_chroma_qp_offset. One invocation parses
+// one substream to its last bit: a slice, a tile, or a row of coding tree blocks where
+// entropy_coding_sync_enabled_flag is 1. Nothing is reconstructed: this is the serial part of
+// a decoder, measured alone.
+//
+// A wavefront row starts from the contexts the row above has after its second coding tree
+// unit, and asks for the depth and skip flags of the units above. Each unit publishes a word
+// when it is parsed. A row that finds the word above it missing looks again for a while and
+// then saves its state and ends, and the next dispatch goes on from there. So the parse is
+// right however the device schedules the rows, and every dispatch moves the topmost
+// unfinished row on by at least one unit.
+//
+// The host parses parameter sets and slice segment headers only. The slice bytes arrive as
+// they are in the NAL unit, emulation prevention bytes included.
+//
+// Everything below the buffer declarations is also valid C++, so that
+// `tools/entropy_host.cpp` can run the same text on the CPU. Keep it that way: no vectors,
+// no `out` parameters, and unsigned literals with a `u`.
+#ifndef HOST
+layout(local_size_x = 1) in;
+layout(binding = 0, std430) readonly buffer Bits { uint words[]; };
+layout(binding = 1, std430) readonly buffer Tables { uint tab[]; };
+layout(binding = 2, std430) readonly buffer Slices { uint slices[]; };
+layout(binding = 3, std430) writeonly buffer Results { uint results[]; };
+layout(binding = 4, std430) coherent buffer Scratch { uint scratch[]; };
+#define SHARED shared
+// What was written before `publish(i, v)` is there for whoever reads `v` with `published(i)`.
+void publish(uint i, uint v) { memoryBarrierBuffer(); atomicExchange(scratch[i], v); }
+uint published(uint i) { uint v = atomicAdd(scratch[i], 0u); memoryBarrierBuffer(); return v; }
+#endif
+
+// Word offsets in the table buffer, as `tables.rs` lays it out. The first words of it are
+// copied to workgroup memory, which answers sooner.
+const uint L_NEXT = 128u, L_SIG = 256u, L_SCAN = 496u, L_POS = 544u, L_SUB = 592u, L_SUBPOS = 685u,
+    L_422 = 778u, LUT_WORDS = 813u, T_INIT = 832u, INIT_WORDS = 64u;
+const uint SLICE_HEADER = 4u, SLICE_WORDS = 16u, RESULT_WORDS = 5u;
+// A saved unit: the phase and the registers, the left edge's intra modes, the contexts of an
+// unfinished row, then those the row below starts from.
+const uint S_MODES = 16u, S_STATE = 20u, S_SYNC = 60u, STATE_WORDS = 40u;
+
+// The first context of each syntax element, as `spec_tables.rs` lays them out.
+const uint C_SAO_MERGE = 0u, C_SAO_TYPE = 1u, C_SPLIT_CU = 2u, C_BYPASS = 5u, C_SKIP = 6u, C_PRED_MODE = 9u,
+    C_PART_MODE = 10u, C_PREV_INTRA = 14u, C_CHROMA_MODE = 15u, C_ROOT_CBF = 16u, C_MERGE_FLAG = 17u,
+    C_MERGE_IDX = 18u, C_INTER_PRED = 19u, C_REF_IDX = 24u, C_MVP = 26u, C_SPLIT_TU = 27u, C_CBF_LUMA = 30u,
+    C_CBF_CHROMA = 32u, C_MVD = 37u, C_QP_DELTA = 39u, C_TSKIP = 41u, C_LAST_X = 43u, C_LAST_Y = 61u,
+    C_CSBF = 79u, C_SIG = 83u, C_GREATER1 = 125u, C_GREATER2 = 149u,
+    C_CHROMA_QP_FLAG = 155u, C_CHROMA_QP_IDX = 156u, CONTEXTS = 157u;
+
+const uint E_RANGE = 1u, E_END = 2u, E_SUBSET = 3u, E_STALLED = 4u;
+const uint DONE = 0x80000000u;
+const uint DC = 1u;
+
+SHARED uint lut[813];
+// Context variables: pStateIdx * 2 + valMPS.
+SHARED uint state[160];
+// IntraPredModeY of the last block along the left and the upper edge, by 4 samples.
+SHARED uint leftMode[16], topMode[16];
+
+// Slice parameters.
+uint sKind, sChroma, sCtb, sMinCb, sMinTb, sMaxTb, sDepthInter, sDepthIntra, sHide, sTskip, sBypass, sAmp, sQpDelta,
+    sWpp, sLast, sMvdL1Zero, sQpGroup, sSaoLuma, sSaoChroma, sMerge, sRef0, sRef1, sPcm, sChromaQp, sWidth, sHeight;
+// Bytes: the next one to fetch, the end of the substream, the zero bytes just before.
+uint rdPos, rdEnd, rdZeros, rdWord;
+// Whole bits at the top of `bitBuf`, for I_PCM and the start of the arithmetic decoder.
+uint bitBuf, bitCnt;
+// The arithmetic decoder. ivlOffset is `cVal >> cSh`; the low `cSh` bits are read ahead.
+// `cRaw` holds the same bytes as they were read, to find the stop bit at the end.
+uint cRange, cVal, cSh, cRaw, bins;
+uint err, sum, coefSum, ctbCount;
+// The coding tree block and, by 8 samples along its edges, CtDepth (two bits) and
+// cu_skip_flag of the last coding unit to the left and above.
+uint ctbX, ctbY, leftDepth, leftSkip, topDepth, topSkip;
+// The coding unit.
+uint cuX, cuY, cuLog2, cuIntra, cuBypass, cuMode[4], cuChroma, qpCoded, chromaQpCoded;
+
+void fail(uint code) { if (err == 0u) err = code | (ctbCount << 8); }
+void mix(uint v) { sum = ((sum << 5) | (sum >> 27)) ^ v; }
+
+// ---- bytes and bits ----
+
+uint nextByte() {
+    if (rdPos >= rdEnd) return 0u;
+    if ((rdPos & 3u) == 0u) rdWord = words[rdPos >> 2];
+    uint b = rdWord & 0xffu;
+    rdWord >>= 8;
+    ++rdPos;
+    if (rdZeros >= 2u && b == 3u) {
+        // emulation_prevention_three_byte (7.3.1.1)
+        rdZeros = 0u;
+        if (rdPos >= rdEnd) return 0u;
+        if ((rdPos & 3u) == 0u) rdWord = words[rdPos >> 2];
+        b = rdWord & 0xffu;
+        rdWord >>= 8;
+        ++rdPos;
+    }
+    rdZeros = (b == 0u) ? rdZeros + 1u : 0u;
+    return b;
+}
+// 1 <= n <= 16.
+uint readBits(uint n) {
+    while (bitCnt < n) {
+        bitBuf |= nextByte() << (24u - bitCnt);
+        bitCnt += 8u;
+    }
+    uint v = bitBuf >> (32u - n);
+    bitBuf <<= n;
+    bitCnt -= n;
+    return v;
+}
+
+// ---- arithmetic decoding, 9.3.2.6 and 9.3.4.3 ----
+
+// At a byte boundary: nine bits of offset and whatever whole bytes were buffered.
+void cabacStart() {
+    cRange = 510u;
+    cVal = readBits(8u) << 8;
+    cVal |= readBits(8u);
+    cSh = 7u;
+    while (bitCnt >= 8u) {
+        cVal = (cVal << 8) | readBits(8u);
+        cSh += 8u;
+    }
+    cRaw = cVal;
+    // 9.3.2.6 forbids an offset of 510 or 511. Everything below relies on it being less
+    // than the range.
+    if ((cVal >> cSh) >= 510u) { fail(E_RANGE); cVal = 0u; }
+}
+void cabacRefill() {
+    do {
+        uint b = nextByte();
+        cVal = (cVal << 8) | b;
+        cRaw = (cRaw << 8) | b;
+        cSh += 8u;
+    } while (cSh <= 15u);
+}
+uint decodeBin(uint ctx) {
+    if (cSh < 8u) cabacRefill();
+    ++bins;
+    uint s = state[ctx];
+    uint lps = (lut[s] >> ((cRange >> 3) & 24u)) & 0xffu;
+    uint range = cRange - lps;
+    uint scaled = range << cSh;
+    uint next = lut[L_NEXT + s];
+    // Without a branch: the LPS takes the upper part of the interval. Either range is 6
+    // to 510 here, so zero to six doublings bring it to 256 or more.
+    bool least = cVal >= scaled;
+    cVal -= least ? scaled : 0u;
+    range = least ? lps : range;
+    uint n = 8u - uint(findMSB(range));
+    cRange = range << n;
+    cSh -= n;
+    state[ctx] = least ? next >> 8 : next & 0xffu;
+    return (s & 1u) ^ uint(least);
+}
+// 0 <= n <= 16 bypass bins at once: each doubling and comparison is a step of a division.
+uint bypass(uint n) {
+    if (cSh < n) cabacRefill();
+    bins += n;
+    cSh -= n;
+    uint scaled = cRange << cSh;
+    uint v = cVal / scaled;
+    cVal -= v * scaled;
+    return v;
+}
+// Bypass bins of 1 up to a 0, at most `most` of them.
+uint bypassOnes(uint most) {
+    uint ones = 0u;
+    while (ones < most) {
+        if (cSh < 8u) cabacRefill();
+        uint v = cVal / (cRange << (cSh - 8u));
+        uint run = (v >= 255u) ? 8u : uint(7 - findMSB(v ^ 255u));
+        bool stops = run < 8u && ones + run < most;
+        run = min(run, most - ones);
+        uint taken = stops ? run + 1u : run;
+        bins += taken;
+        cSh -= taken;
+        cVal -= (v >> (8u - taken)) * (cRange << cSh);
+        ones += run;
+        if (stops) break;
+    }
+    return ones;
+}
+uint decodeTerminate() {
+    if (cSh < 8u) cabacRefill();
+    ++bins;
+    cRange -= 2u;
+    if (cVal >= (cRange << cSh)) return 1u;
+    if (cRange < 256u) {
+        cRange <<= 1;
+        --cSh;
+    }
+    return 0u;
+}
+// The substream is over: the last bit taken into the offset is its stop or alignment bit,
+// and nothing but zeros follow it.
+void checkEnd() {
+    if (((cRaw >> cSh) & 1u) == 0u || (cRaw & ((1u << cSh) - 1u)) != 0u) fail(E_END);
+    while (rdPos < rdEnd) {
+        if (nextByte() != 0u) { fail(E_END); break; }
+    }
+}
+// 9.3.2.2
+void initContexts(uint initType, uint qp) {
+    for (uint i = 0u; i < CONTEXTS; ++i) {
+        uint value = tab[T_INIT + INIT_WORDS * initType + (i >> 2)] >> (8u * (i & 3u));
+        int m = int((value >> 4) & 15u) * 5 - 45, n = (int(value & 15u) << 3) - 16;
+        uint pre = uint(clamp(((m * int(qp)) >> 4) + n, 1, 126));
+        state[i] = (pre <= 63u) ? 2u * (63u - pre) : 2u * (pre - 64u) + 1u;
+    }
+}
+void saveContexts(uint at) {
+    for (uint i = 0u; i < STATE_WORDS; ++i) {
+        uint k = 4u * i;
+        scratch[at + i] = state[k] | (state[k + 1u] << 8) | (state[k + 2u] << 16) | (state[k + 3u] << 24);
+    }
+}
+void loadContexts(uint at) {
+    for (uint i = 0u; i < CONTEXTS; ++i) state[i] = (scratch[at + (i >> 2)] >> (8u * (i & 3u))) & 0xffu;
+}
+
+// ---- residual_coding, 7.3.8.11 ----
+
+// coeff_abs_level_remaining, 9.3.3.11
+uint remaining(uint rice) {
+    uint prefix = bypassOnes(20u);
+    if (prefix < 4u) return (prefix << rice) + bypass(rice);
+    uint n = prefix - 3u;
+    if (n + rice > 16u) { fail(E_RANGE); return 0u; }
+    return (((1u << n) + 2u) << rice) + bypass(n + rice);
+}
+
+void residual(uint x0, uint y0, uint log2Size, uint c, uint scan) {
+    uint chroma = min(c, 1u);
+    if (sTskip != 0u && cuBypass == 0u && log2Size == 2u) mix(decodeBin(C_TSKIP + chroma));
+    // The last significant coefficient.
+    uint most = 2u * log2Size - 1u, lastX = 0u, lastY = 0u;
+    uint offset = (c == 0u) ? 3u * (log2Size - 2u) + ((log2Size - 1u) >> 2) : 15u;
+    uint shift = (c == 0u) ? (log2Size + 1u) >> 2 : log2Size - 2u;
+    while (lastX < most && decodeBin(C_LAST_X + offset + (lastX >> shift)) != 0u) ++lastX;
+    while (lastY < most && decodeBin(C_LAST_Y + offset + (lastY >> shift)) != 0u) ++lastY;
+    if (lastX > 3u) {
+        uint n = (lastX >> 1) - 1u;
+        lastX = ((2u + (lastX & 1u)) << n) + bypass(n);
+    }
+    if (lastY > 3u) {
+        uint n = (lastY >> 1) - 1u;
+        lastY = ((2u + (lastY & 1u)) << n) + bypass(n);
+    }
+    if (scan == 2u) { uint t = lastX; lastX = lastY; lastY = t; }
+    // The scan of the 4x4 sub-blocks: 1, 2x2 by scan, 4x4 and 8x8.
+    uint sub = (log2Size == 2u) ? 0u : (log2Size == 3u) ? 1u + 4u * scan : (log2Size == 4u) ? 13u : 29u;
+    uint last = lut[L_SUBPOS + sub + ((lastY >> 2) << (log2Size - 2u)) + (lastX >> 2)];
+    uint lastPos = lut[L_POS + 16u * scan + 4u * (lastY & 3u) + (lastX & 3u)];
+    uint edge = (1u << (log2Size - 2u)) - 1u;
+    // coded_sub_block_flag, a bit each: eight to a row.
+    uint coded0 = 0u, coded1 = 0u;
+    uint sigBase = C_SIG + 27u * chroma;
+    uint salt = (x0 | (y0 << 16)) * 0x85ebca6bu + (c | (log2Size << 2)) * 0xc2b2ae35u;
+    // greater1Ctx after the sub-block before, where 0 raises the next ctxSet.
+    uint greater1Ctx = 1u;
+    for (uint left = last + 1u; left > 0u && err == 0u; --left) {
+        uint i = left - 1u;
+        uint at = lut[L_SUB + sub + i], xS = at & 7u, yS = at >> 3;
+        uint right = 0u, below = 0u;
+        if (xS < edge) right = (((yS < 4u) ? coded0 : coded1) >> (8u * (yS & 3u) + xS + 1u)) & 1u;
+        if (yS < edge) below = (((yS < 3u) ? coded0 : coded1) >> (8u * ((yS + 1u) & 3u) + xS)) & 1u;
+        bool inferred = i < last && i > 0u;
+        if (inferred && decodeBin(C_CSBF + 2u * chroma + (right | below)) == 0u) continue;
+        if (yS < 4u) coded0 |= 1u << (8u * yS + xS);
+        else coded1 |= 1u << (8u * (yS - 4u) + xS);
+        // sig_coeff_flag, 9.3.4.2.5. The table has sigCtx by scan, neighbours and position.
+        uint row = L_SIG + 80u * scan + 16u * ((log2Size == 2u) ? 4u : right | (below << 1));
+        uint base = sigBase;
+        if (log2Size > 2u) {
+            if (c != 0u) base += (log2Size == 3u) ? 9u : 12u;
+            else base += ((i > 0u) ? 3u : 0u) + ((log2Size > 3u) ? 21u : (scan == 0u) ? 9u : 15u);
+        }
+        uint n = (i == last) ? lastPos : 16u;
+        uint sig = (i == last) ? 1u << lastPos : 0u;
+        while (n > 1u) {
+            --n;
+            sig |= decodeBin(base + lut[row + n]) << n;
+        }
+        if (n == 1u) {
+            // The first position: inferred when nothing else is in a sub-block coded as having some.
+            if (inferred && sig == 0u) sig = 1u;
+            else sig |= decodeBin((i == 0u) ? sigBase : base + lut[row]);
+        }
+        if (sig == 0u) continue;
+        // coeff_abs_level_greater1_flag and coeff_abs_level_greater2_flag
+        uint ctxSet = ((i == 0u || c > 0u) ? 0u : 2u) + ((greater1Ctx == 0u) ? 1u : 0u);
+        uint ctx = C_GREATER1 + 16u * chroma + 4u * ctxSet;
+        uint todo = sig, greater1 = 0u, greater2 = 0u, count = 0u;
+        greater1Ctx = 1u;
+        while (todo != 0u && count < 8u) {
+            uint k = uint(findMSB(todo));
+            todo ^= 1u << k;
+            ++count;
+            if (decodeBin(ctx + greater1Ctx) != 0u) {
+                greater1 |= 1u << k;
+                greater1Ctx = 0u;
+            } else if (greater1Ctx > 0u && greater1Ctx < 3u) ++greater1Ctx;
+        }
+        uint first2 = 16u;
+        if (greater1 != 0u) {
+            first2 = uint(findMSB(greater1));
+            greater2 = decodeBin(C_GREATER2 + 4u * chroma + ctxSet);
+        }
+        // coeff_sign_flag, the first in the top bit.
+        uint total = uint(bitCount(sig));
+        bool hidden = sHide != 0u && cuBypass == 0u && findMSB(sig) - findLSB(sig) > 3;
+        uint signs = total - (hidden ? 1u : 0u);
+        uint sign = bypass(signs) << (32u - signs);
+        uint rice = 0u, parity = 0u;
+        todo = sig;
+        count = 0u;
+        while (todo != 0u) {
+            uint k = uint(findMSB(todo));
+            todo ^= 1u << k;
+            uint level = 1u + ((greater1 >> k) & 1u) + ((k == first2) ? greater2 : 0u);
+            if (level == ((count < 8u) ? ((k == first2) ? 3u : 2u) : 1u)) {
+                level += remaining(rice);
+                if (level > (3u << rice)) rice = min(rice + 1u, 4u);
+            }
+            parity ^= level;
+            bool negative = (sign >> 31) != 0u;
+            if (hidden && todo == 0u) negative = (parity & 1u) != 0u;
+            sign <<= 1;
+            ++count;
+            // The coefficient as a decoder would store it, by position: a sum, so that the
+            // order in which another decoder visits them does not matter.
+            uint p = lut[L_SCAN + 16u * scan + k];
+            uint place = (4u * xS + (p & 3u)) | ((4u * yS + (p >> 2)) << 5);
+            uint h = (salt + (place | ((negative ? 0u - level : level) << 16))) * 0x9e3779b1u;
+            coefSum += h ^ (h >> 15);
+        }
+    }
+}
+
+// ---- transform_tree and transform_unit, 7.3.8.8 to 7.3.8.10 ----
+
+uint scanOf(uint mode) {
+    if (mode >= 6u && mode <= 14u) return 2u;
+    return (mode >= 22u && mode <= 30u) ? 1u : 0u;
+}
+void qpDelta() {
+    if (sQpDelta == 0u || qpCoded != 0u) return;
+    qpCoded = 1u;
+    uint v = 0u;
+    while (v < 5u && decodeBin(C_QP_DELTA + min(v, 1u)) != 0u) ++v;
+    if (v == 5u) {
+        // EG0
+        uint k = bypassOnes(16u);
+        v += ((1u << k) - 1u) + bypass(k);
+    }
+    if (v != 0u) v = 2u * v + bypass(1u);
+    mix(v);
+}
+void chromaQpOffset() {
+    if ((sChromaQp & 1u) == 0u || chromaQpCoded != 0u) return;
+    chromaQpCoded = 1u;
+    uint v = decodeBin(C_CHROMA_QP_FLAG), most = sChromaQp >> 4;
+    // cu_chroma_qp_offset_idx: every bin has the same context.
+    if (v != 0u) while (v <= most && decodeBin(C_CHROMA_QP_IDX) != 0u) ++v;
+    mix(v);
+}
+// The chroma blocks of one component: one, or two on top of each other in 4:2:2.
+void residualChroma(uint x0, uint y0, uint log2Size, uint c, uint cbf, uint scan) {
+    if ((cbf & 1u) != 0u) residual(x0, y0, log2Size, c, scan);
+    if ((cbf & 2u) != 0u) residual(x0, y0 + (1u << log2Size), log2Size, c, scan);
+}
+void transformTree(bool interSplit) {
+    uint split4 = (cuIntra != 0u && cuMode[1] != 255u) ? 1u : 0u;
+    uint maxDepth = (cuIntra != 0u) ? sDepthIntra + split4 : sDepthInter;
+    // cbf_cb and cbf_cr by trafoDepth, two bits each.
+    uint cbfCb = 0u, cbfCr = 0u;
+    uint units = 1u << (2u * (cuLog2 - 2u));
+    // In z-scan order of 4x4 blocks. The tree is walked without a stack: a block that starts
+    // at `z` is the largest one aligned to it whose parent is already split.
+    uint z = 0u;
+    while (z < units && err == 0u) {
+        uint log2Size = (z == 0u) ? cuLog2 : min(cuLog2, 2u + (uint(findLSB(z)) >> 1));
+        uint x0 = cuX, y0 = cuY;
+        for (uint b = 0u; b < cuLog2 - 2u; ++b) {
+            x0 += ((z >> (2u * b)) & 1u) << (b + 2u);
+            y0 += ((z >> (2u * b + 1u)) & 1u) << (b + 2u);
+        }
+        while (true) {
+            uint depth = cuLog2 - log2Size, split;
+            if (log2Size <= sMaxTb && log2Size > sMinTb && depth < maxDepth && !(split4 != 0u && depth == 0u))
+                split = decodeBin(C_SPLIT_TU + 5u - log2Size);
+            else split = (log2Size > sMaxTb || (depth == 0u && (split4 != 0u || interSplit))) ? 1u : 0u;
+            if (sChroma != 0u) {
+                uint above = (depth == 0u) ? 3u : 2u * (depth - 1u);
+                uint cb = (depth == 0u) ? 1u : (cbfCb >> above) & 3u, cr = (depth == 0u) ? 1u : (cbfCr >> above) & 3u;
+                if (log2Size > 2u) {
+                    bool two = sChroma == 2u && (split == 0u || log2Size == 3u);
+                    if (cb != 0u) {
+                        cb = decodeBin(C_CBF_CHROMA + depth);
+                        if (two) cb |= decodeBin(C_CBF_CHROMA + depth) << 1;
+                    }
+                    if (cr != 0u) {
+                        cr = decodeBin(C_CBF_CHROMA + depth);
+                        if (two) cr |= decodeBin(C_CBF_CHROMA + depth) << 1;
+                    }
+                }
+                cbfCb = (cbfCb & ~(3u << (2u * depth))) | (cb << (2u * depth));
+                cbfCr = (cbfCr & ~(3u << (2u * depth))) | (cr << (2u * depth));
+            }
+            if (split == 0u) {
+                uint cb = (cbfCb >> (2u * depth)) & 3u, cr = (cbfCr >> (2u * depth)) & 3u, luma = 1u;
+                if (cuIntra != 0u || depth != 0u || (cb | cr) != 0u) luma = decodeBin(C_CBF_LUMA + ((depth == 0u) ? 1u : 0u));
+                mix(luma | (cb << 1) | (cr << 3) | (log2Size << 5));
+                if ((luma | cb | cr) != 0u) {
+                    qpDelta();
+                    if ((cb | cr) != 0u && cuBypass == 0u) chromaQpOffset();
+                    if (luma != 0u) {
+                        uint part = (split4 == 0u) ? 0u : z >> (2u * (cuLog2 - 3u));
+                        residual(x0, y0, log2Size, 0u, (cuIntra != 0u && log2Size <= 3u) ? scanOf(cuMode[part]) : 0u);
+                    }
+                    uint size = max(2u, log2Size - 1u);
+                    uint scan = (cuIntra != 0u && size == 2u) ? scanOf(cuChroma) : 0u;
+                    if (log2Size > 2u) {
+                        residualChroma(x0, y0, size, 1u, cb, scan);
+                        residualChroma(x0, y0, size, 2u, cr, scan);
+                    } else if ((z & 3u) == 3u) {
+                        // Four 4x4 luma blocks share the chroma of their parent.
+                        residualChroma(x0 - 4u, y0 - 4u, size, 1u, cb, scan);
+                        residualChroma(x0 - 4u, y0 - 4u, size, 2u, cr, scan);
+                    }
+                }
+                z += 1u << (2u * (log2Size - 2u));
+                break;
+            }
+            --log2Size;
+        }
+    }
+}
+
+// ---- coding_unit and prediction_unit, 7.3.8.5 to 7.3.8.7 and 7.3.8.9 ----
+
+// Truncated unary bins, the first `coded` of them with a context each.
+uint unary(uint ctx, uint coded, uint most) {
+    uint v = 0u;
+    while (v < most && v < coded) {
+        if (decodeBin(ctx + v) == 0u) return v;
+        ++v;
+    }
+    return v + bypassOnes(most - v);
+}
+void mvdCoding() {
+    uint gx = decodeBin(C_MVD), gy = decodeBin(C_MVD);
+    if (gx != 0u) gx += decodeBin(C_MVD + 1u);
+    if (gy != 0u) gy += decodeBin(C_MVD + 1u);
+    for (uint i = 0u; i < 2u; ++i) {
+        uint v = (i == 0u) ? gx : gy;
+        if (v == 0u) continue;
+        if (v == 2u) {
+            // abs_mvd_minus2, EG1
+            uint k = bypassOnes(15u);
+            v += ((1u << k) - 1u) * 2u + (bypass(k) << 1);
+            v += bypass(1u);
+        }
+        mix((v << 1) | bypass(1u));
+    }
+}
+// Returns merge_flag.
+uint predictionUnit(uint skip, uint sizeSum) {
+    uint merge = (skip != 0u) ? 1u : decodeBin(C_MERGE_FLAG);
+    if (merge != 0u) {
+        mix((sMerge > 1u) ? unary(C_MERGE_IDX, 1u, sMerge - 1u) : 0u);
+        return 1u;
+    }
+    // inter_pred_idc: 0 list 0, 1 list 1, 2 both.
+    uint lists = 0u;
+    if (sKind == 1u) {
+        if (sizeSum != 12u && decodeBin(C_INTER_PRED + sCtb - cuLog2) != 0u) lists = 2u;
+        else lists = decodeBin(C_INTER_PRED + 4u);
+    }
+    mix(lists);
+    if (lists != 1u) {
+        if (sRef0 > 0u) mix(unary(C_REF_IDX, 2u, sRef0));
+        mvdCoding();
+        mix(decodeBin(C_MVP));
+    }
+    if (lists != 0u) {
+        if (sRef1 > 0u) mix(unary(C_REF_IDX, 2u, sRef1));
+        if (sMvdL1Zero == 0u || lists != 2u) mvdCoding();
+        mix(decodeBin(C_MVP));
+    }
+    return 0u;
+}
+void pcm() {
+    // The bits read ahead hold the whole bytes that follow the alignment bits.
+    uint whole = cSh >> 3;
+    bitBuf = (whole == 0u) ? 0u : cVal << (32u - 8u * whole);
+    bitCnt = 8u * whole;
+    uint depthY = (sPcm >> 8) & 31u, depthC = (sPcm >> 16) & 31u, luma = 1u << (2u * cuLog2);
+    for (uint i = 0u; i < luma; ++i) mix(readBits(depthY));
+    uint chroma = (sChroma == 0u) ? 0u : (luma >> 2) << sChroma;
+    for (uint i = 0u; i < chroma; ++i) mix(readBits(depthC));
+    cabacStart();
+}
+// Derive IntraPredModeY of a block, 8.4.2, and leave it on the edges.
+uint intraMode(uint x, uint y, uint size, uint coded) {
+    uint a = leftMode[y], b = topMode[x], mode;
+    uint m0 = a, m1 = b, m2;
+    if (a == b) {
+        if (a < 2u) { m0 = 0u; m1 = 1u; m2 = 26u; }
+        else { m1 = 2u + ((a + 29u) & 31u); m2 = 2u + ((a - 1u) & 31u); }
+    } else m2 = (a != 0u && b != 0u) ? 0u : (a != 1u && b != 1u) ? 1u : 26u;
+    if (coded < 3u) mode = (coded == 0u) ? m0 : (coded == 1u) ? m1 : m2;
+    else {
+        mode = coded - 3u;
+        uint t;
+        if (m0 > m1) { t = m0; m0 = m1; m1 = t; }
+        if (m0 > m2) { t = m0; m0 = m2; m2 = t; }
+        if (m1 > m2) { t = m1; m1 = m2; m2 = t; }
+        if (mode >= m0) ++mode;
+        if (mode >= m1) ++mode;
+        if (mode >= m2) ++mode;
+    }
+    for (uint i = 0u; i < size; ++i) {
+        leftMode[y + i] = mode;
+        topMode[x + i] = mode;
+    }
+    return mode;
+}
+void codingUnit() {
+    uint mask = (1u << sCtb) - 1u, size = 1u << cuLog2;
+    uint x8 = (cuX & mask) >> 3, y8 = (cuY & mask) >> 3, n8 = size >> 3;
+    uint x4 = 2u * x8, y4 = 2u * y8, n4 = 2u * n8;
+    uint skip = 0u, root = 1u, isPcm = 0u;
+    // PartMode: 0 is 2Nx2N, 1 2NxN, 2 Nx2N, 3 NxN, then 2NxnU, 2NxnD, nLx2N and nRx2N.
+    uint part = 0u;
+    cuBypass = (sBypass != 0u) ? decodeBin(C_BYPASS) : 0u;
+    cuIntra = 1u;
+    cuMode[1] = 255u;
+    if (sKind != 2u) skip = decodeBin(C_SKIP + ((leftSkip >> y8) & 1u) + ((topSkip >> x8) & 1u));
+    if (skip != 0u) {
+        cuIntra = 0u;
+        root = 0u;
+        mix(0x100u | cuLog2);
+        predictionUnit(1u, 0u);
+    } else {
+        if (sKind != 2u) cuIntra = decodeBin(C_PRED_MODE);
+        if (cuIntra != 0u) {
+            if (cuLog2 == sMinCb) part = (decodeBin(C_PART_MODE) != 0u) ? 0u : 3u;
+            if (part == 0u && (sPcm & 1u) != 0u && cuLog2 >= ((sPcm >> 1) & 7u) && cuLog2 <= ((sPcm >> 4) & 7u))
+                isPcm = decodeTerminate();
+            mix(cuLog2 | (part << 3) | (isPcm << 6));
+            if (isPcm != 0u) {
+                pcm();
+                root = 0u;
+            } else {
+                uint blocks = (part == 3u) ? 4u : 1u, flags = 0u;
+                for (uint i = 0u; i < blocks; ++i) flags |= decodeBin(C_PREV_INTRA) << i;
+                for (uint i = 0u; i < blocks; ++i) {
+                    // mpm_idx below 3, rem_intra_luma_pred_mode above.
+                    uint coded = (((flags >> i) & 1u) != 0u) ? bypassOnes(2u) : 3u + bypass(5u);
+                    uint n = (blocks == 4u) ? n8 : n4;
+                    cuMode[i] = intraMode(x4 + n * (i & 1u), y4 + n * (i >> 1), n, coded);
+                    mix(cuMode[i]);
+                }
+                if (sChroma != 0u) {
+                    // Tables 8-2 and 8-3.
+                    uint coded = (decodeBin(C_CHROMA_MODE) != 0u) ? bypass(2u) : 4u, mode = cuMode[0];
+                    if (coded < 4u) {
+                        uint named = (coded == 0u) ? 0u : (coded == 1u) ? 26u : (coded == 2u) ? 10u : 1u;
+                        mode = (mode == named) ? 34u : named;
+                    }
+                    cuChroma = (sChroma == 2u) ? lut[L_422 + mode] : mode;
+                    mix(cuChroma);
+                }
+            }
+        } else {
+            // part_mode, 9.3.3.7
+            if (decodeBin(C_PART_MODE) == 0u) {
+                uint wide = decodeBin(C_PART_MODE + 1u);
+                part = (wide != 0u) ? 1u : 2u;
+                if (cuLog2 == sMinCb) {
+                    if (cuLog2 > 3u && wide == 0u && decodeBin(C_PART_MODE + 2u) == 0u) part = 3u;
+                } else if (sAmp != 0u && decodeBin(C_PART_MODE + 3u) == 0u)
+                    part = ((wide != 0u) ? 4u : 6u) + bypass(1u);
+            }
+            mix(cuLog2 | (part << 3) | 0x80u);
+            uint merge;
+            if (part == 0u) merge = predictionUnit(0u, 2u * size);
+            else if (part == 3u) {
+                for (uint i = 0u; i < 4u; ++i) predictionUnit(0u, size);
+            } else {
+                // The two sides of each half, or of the quarter and the rest.
+                uint first = (part < 3u) ? size >> 1 : ((part & 1u) == 0u) ? size >> 2 : size - (size >> 2);
+                predictionUnit(0u, size + first);
+                predictionUnit(0u, 2u * size - first);
+            }
+            if (part != 0u || merge == 0u) root = decodeBin(C_ROOT_CBF);
+            mix(root);
+        }
+    }
+    if (cuIntra == 0u || isPcm != 0u) {
+        for (uint i = 0u; i < n4; ++i) {
+            leftMode[y4 + i] = DC;
+            topMode[x4 + i] = DC;
+        }
+    }
+    uint ones = (1u << n8) - 1u, depth = (sCtb - cuLog2) * 0x5555u, ones2 = (1u << (2u * n8)) - 1u;
+    leftDepth = (leftDepth & ~(ones2 << (2u * y8))) | ((depth & ones2) << (2u * y8));
+    topDepth = (topDepth & ~(ones2 << (2u * x8))) | ((depth & ones2) << (2u * x8));
+    leftSkip = (leftSkip & ~(ones << y8)) | ((skip * ones) << y8);
+    topSkip = (topSkip & ~(ones << x8)) | ((skip * ones) << x8);
+    if (root != 0u) transformTree(sDepthInter == 0u && cuIntra == 0u && part != 0u);
+}
+
+// ---- coding_tree_unit, 7.3.8.2 to 7.3.8.4 ----
+
+void sao(bool left, bool up, uint most) {
+    if (left && decodeBin(C_SAO_MERGE) != 0u) { mix(1u); return; }
+    if (up && decodeBin(C_SAO_MERGE) != 0u) { mix(2u); return; }
+    uint type = 0u;
+    for (uint c = 0u; c < ((sChroma != 0u) ? 3u : 1u); ++c) {
+        if (((c == 0u) ? sSaoLuma : sSaoChroma) == 0u) continue;
+        if (c < 2u) {
+            type = decodeBin(C_SAO_TYPE);
+            // 1 is a band offset, 2 an edge offset.
+            if (type != 0u) type += bypass(1u);
+        }
+        mix(type);
+        if (type == 0u) continue;
+        uint nonzero = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint v = bypassOnes((c == 0u) ? most & 31u : most >> 5);
+            if (v != 0u) ++nonzero;
+            mix(v);
+        }
+        if (type == 1u) {
+            mix(bypass(nonzero));
+            mix(bypass(5u));
+        } else if (c < 2u) mix(bypass(2u));
+    }
+}
+void codingTree() {
+    uint units = 1u << (2u * (sCtb - 3u));
+    // In z-scan order of 8x8 blocks, as `transformTree` walks its own.
+    uint z = 0u;
+    while (z < units && err == 0u) {
+        uint log2Size = (z == 0u) ? sCtb : min(sCtb, 3u + (uint(findLSB(z)) >> 1));
+        uint x0 = ctbX << sCtb, y0 = ctbY << sCtb, x8 = 0u, y8 = 0u;
+        for (uint b = 0u; b < 3u; ++b) {
+            x8 |= ((z >> (2u * b)) & 1u) << b;
+            y8 |= ((z >> (2u * b + 1u)) & 1u) << b;
+        }
+        x0 += 8u * x8;
+        y0 += 8u * y8;
+        while (true) {
+            uint size = 1u << log2Size;
+            // A block outside the picture has no syntax.
+            if (x0 >= sWidth || y0 >= sHeight) break;
+            uint split = (log2Size > sMinCb) ? 1u : 0u, depth = sCtb - log2Size;
+            if (split != 0u && x0 + size <= sWidth && y0 + size <= sHeight) {
+                uint inc = (((leftDepth >> (2u * y8)) & 3u) > depth) ? 1u : 0u;
+                if (((topDepth >> (2u * x8)) & 3u) > depth) ++inc;
+                split = decodeBin(C_SPLIT_CU + inc);
+            }
+            if (log2Size >= sQpGroup) qpCoded = 0u;
+            if (log2Size >= ((sChromaQp >> 1) & 7u)) chromaQpCoded = 0u;
+            if (split == 0u) {
+                cuX = x0;
+                cuY = y0;
+                cuLog2 = log2Size;
+                codingUnit();
+                break;
+            }
+            --log2Size;
+        }
+        z += 1u << (2u * (log2Size - 3u));
+    }
+}
+
+// Look for a published word, for as long as `slices[1]` says.
+uint waitFor(uint at) {
+    uint v = published(at);
+    for (uint i = 0u; v == 0u && i < slices[1]; ++i) v = published(at);
+    return v;
+}
+
+void run(uint index) {
+    if (index >= slices[0]) return;
+    uint s = SLICE_HEADER + SLICE_WORDS * index, r = RESULT_WORDS * index, save = slices[s + 11u];
+    uint flags = slices[s + 2u], flags1 = slices[s + 3u];
+    sWpp = (flags >> 29) & 1u;
+    uint phase = (sWpp != 0u) ? scratch[save] : 0u;
+    if (phase == 2u) return;
+    for (uint i = 0u; i < LUT_WORDS; ++i) lut[i] = tab[i];
+    sKind = flags & 3u;
+    sChroma = (flags >> 4) & 3u;
+    sCtb = (flags >> 6) & 7u;
+    sMinCb = (flags >> 9) & 7u;
+    sMinTb = (flags >> 12) & 7u;
+    sMaxTb = (flags >> 15) & 7u;
+    sDepthInter = (flags >> 18) & 7u;
+    sDepthIntra = (flags >> 21) & 7u;
+    sHide = (flags >> 24) & 1u;
+    sTskip = (flags >> 25) & 1u;
+    sBypass = (flags >> 26) & 1u;
+    sAmp = (flags >> 27) & 1u;
+    sQpDelta = (flags >> 28) & 1u;
+    sLast = (flags >> 30) & 1u;
+    sMvdL1Zero = flags >> 31;
+    sQpGroup = (flags1 >> 6) & 7u;
+    sSaoLuma = (flags1 >> 9) & 1u;
+    sSaoChroma = (flags1 >> 10) & 1u;
+    uint saoMost = (flags1 >> 11) & 1023u;
+    sMerge = (flags1 >> 21) & 7u;
+    sRef0 = (flags1 >> 24) & 15u;
+    sRef1 = flags1 >> 28;
+    sPcm = slices[s + 13u];
+    sChromaQp = slices[s + 14u];
+    sWidth = slices[s + 9u] & 0xffffu;
+    sHeight = slices[s + 9u] >> 16;
+    uint width = slices[s + 12u], top = slices[s + 10u];
+    // The tile, and where the slice starts in it.
+    uint tx0 = slices[s + 6u] & 0xffffu, tx1 = slices[s + 6u] >> 16;
+    uint ty0 = slices[s + 7u] & 0xffffu, ty1 = slices[s + 7u] >> 16;
+    uint sx = slices[s + 8u] & 0xffffu, sy = slices[s + 8u] >> 16;
+    ctbX = slices[s + 5u] % width;
+    ctbY = slices[s + 5u] / width;
+    rdEnd = slices[s + 1u];
+    bitBuf = 0u;
+    bitCnt = 0u;
+    err = 0u;
+    qpCoded = 0u;
+    chromaQpCoded = 0u;
+    // The row above, where the slice reaches it: 6.4.1 with (x0 + CtbSizeY, y0 - CtbSizeY).
+    bool synced = sWpp != 0u && ctbX == tx0 && ctbY > ty0 && tx0 + 1u < tx1 &&
+        (ctbY - 1u > sy || (ctbY - 1u == sy && tx0 + 1u >= sx));
+    if (phase == 0u) {
+        rdPos = slices[s];
+        rdZeros = 0u;
+        rdWord = words[rdPos >> 2] >> (8u * (rdPos & 3u));
+        bins = 0u;
+        sum = 0u;
+        coefSum = 0u;
+        ctbCount = 0u;
+        leftDepth = 0u;
+        leftSkip = 0u;
+        for (uint i = 0u; i < 16u; ++i) leftMode[i] = DC;
+        if (synced && waitFor(top + (ctbY - 1u) * width + tx0 + 1u) == 0u) {
+            results[r] = E_STALLED;
+            return;
+        }
+        // The unit before this one is the row above.
+        if (synced) loadContexts(slices[s + 11u - SLICE_WORDS] + S_SYNC);
+        else initContexts((flags >> 2) & 3u, flags1 & 63u);
+        cabacStart();
+    } else {
+        rdPos = scratch[save + 1u];
+        rdZeros = scratch[save + 2u];
+        rdWord = scratch[save + 3u];
+        cRange = scratch[save + 4u];
+        cVal = scratch[save + 5u];
+        cSh = scratch[save + 6u];
+        cRaw = scratch[save + 7u];
+        bins = scratch[save + 8u];
+        sum = scratch[save + 9u];
+        coefSum = scratch[save + 10u];
+        ctbCount = scratch[save + 11u];
+        leftDepth = scratch[save + 12u];
+        leftSkip = scratch[save + 13u];
+        ctbX = scratch[save + 14u];
+        for (uint i = 0u; i < 16u; ++i) leftMode[i] = (scratch[save + S_MODES + (i >> 2)] >> (8u * (i & 3u))) & 0xffu;
+        loadContexts(save + S_STATE);
+    }
+    uint row = ctbY;
+    while (true) {
+        uint here = top + ctbY * width + ctbX;
+        bool left = ctbX > tx0 && (ctbY > sy || ctbX > sx);
+        bool up = ctbY > ty0 && (ctbY - 1u > sy || (ctbY - 1u == sy && ctbX >= sx));
+        uint above = 0u;
+        if (up) {
+            above = (sWpp != 0u) ? waitFor(here - width) : scratch[here - width];
+            if (above == 0u) {
+                scratch[save + 1u] = rdPos;
+                scratch[save + 2u] = rdZeros;
+                scratch[save + 3u] = rdWord;
+                scratch[save + 4u] = cRange;
+                scratch[save + 5u] = cVal;
+                scratch[save + 6u] = cSh;
+                scratch[save + 7u] = cRaw;
+                scratch[save + 8u] = bins;
+                scratch[save + 9u] = sum;
+                scratch[save + 10u] = coefSum;
+                scratch[save + 11u] = ctbCount;
+                scratch[save + 12u] = leftDepth;
+                scratch[save + 13u] = leftSkip;
+                scratch[save + 14u] = ctbX;
+                for (uint i = 0u; i < 4u; ++i) {
+                    uint k = 4u * i;
+                    scratch[save + S_MODES + i] = leftMode[k] | (leftMode[k + 1u] << 8) | (leftMode[k + 2u] << 16) | (leftMode[k + 3u] << 24);
+                }
+                saveContexts(save + S_STATE);
+                scratch[save] = 1u;
+                results[r] = E_STALLED;
+                return;
+            }
+        }
+        topDepth = above & 0xffffu;
+        topSkip = (above >> 16) & 0xffu;
+        for (uint i = 0u; i < 16u; ++i) topMode[i] = DC;
+        if (!left) {
+            leftDepth = 0u;
+            leftSkip = 0u;
+            for (uint i = 0u; i < 16u; ++i) leftMode[i] = DC;
+        }
+        if ((sSaoLuma | sSaoChroma) != 0u) sao(left, up, saoMost);
+        codingTree();
+        ++ctbCount;
+        if (sWpp != 0u && ctbX == tx0 + 1u) saveContexts(save + S_SYNC);
+        publish(here, DONE | topDepth | (topSkip << 16));
+        if (err != 0u) break;
+        uint last = decodeTerminate();
+        ++ctbX;
+        if (ctbX == tx1) {
+            ctbX = tx0;
+            ++ctbY;
+        }
+        bool over = ctbX == tx0 && (sWpp != 0u || ctbY == ty1);
+        if (last != 0u) {
+            // end_of_slice_segment_flag belongs in the last substream of the segment.
+            if (sLast == 0u) fail(E_SUBSET);
+            else checkEnd();
+            break;
+        }
+        if (over) {
+            // end_of_subset_one_bit
+            if (sLast != 0u || decodeTerminate() == 0u) fail(E_SUBSET);
+            else checkEnd();
+            break;
+        }
+    }
+    if (sWpp != 0u) {
+        // Do not leave the rows below waiting for the rest of a row that failed.
+        if (err != 0u) for (uint x = tx0; x < tx1; ++x) publish(top + row * width + x, DONE);
+        scratch[save] = 2u;
+    }
+    results[r] = err;
+    results[r + 1u] = ctbCount;
+    results[r + 2u] = sum;
+    results[r + 3u] = bins;
+    results[r + 4u] = coefSum;
+}
+
+#ifndef HOST
+void main() { run(gl_GlobalInvocationID.x); }
+#endif

@@ -8,7 +8,7 @@
 // in the NAL unit, emulation prevention bytes included.
 //
 // Everything below the buffer declarations is also valid C++, so that
-// `tools/h264_entropy_host.cpp` can run the same text on the CPU. Keep it that way: no
+// `tools/entropy_host.cpp` can run the same text on the CPU. Keep it that way: no
 // vectors, no `out` parameters, and unsigned literals with a `u`.
 #ifndef HOST
 layout(local_size_x = 1) in;
