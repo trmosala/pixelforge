@@ -295,6 +295,11 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Result<()> {
     for _ in 0..size {
         if next_scale != 0 {
             let delta = r.se()?;
+            if !(-128..=127).contains(&delta) {
+                return Err(PixelForgeError::InvalidInput(format!(
+                    "H.264 scaling list: delta_scale is {delta}"
+                )));
+            }
             next_scale = (last_scale + delta + 256) % 256;
         }
         if next_scale != 0 {
@@ -346,17 +351,18 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         }
     }
 
-    sps.log2_max_frame_num_minus4 = r.ue()? as u8;
+    sps.log2_max_frame_num_minus4 = bounded(r.ue()?, 12, "log2_max_frame_num_minus4")?;
     sps.pic_order_cnt_type = r.ue()? as u8;
     match sps.pic_order_cnt_type {
         0 => {
-            sps.log2_max_pic_order_cnt_lsb_minus4 = r.ue()? as u8;
+            sps.log2_max_pic_order_cnt_lsb_minus4 =
+                bounded(r.ue()?, 12, "log2_max_pic_order_cnt_lsb_minus4")?;
         }
         1 => {
             sps.delta_pic_order_always_zero_flag = r.flag()?;
             sps.offset_for_non_ref_pic = r.se()?;
             sps.offset_for_top_to_bottom_field = r.se()?;
-            let num = r.ue()?;
+            let num = bounded(r.ue()?, 255, "num_ref_frames_in_pic_order_cnt_cycle")?;
             for _ in 0..num {
                 sps.offsets_for_ref_frame.push(r.se()?);
             }
@@ -571,7 +577,12 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
             let scaling = r.flag()?;
             if scaling {
                 let chroma_idc = sps_chroma_format_idc(pps.sps_id).unwrap_or(1);
-                let count = 6 + if chroma_idc == 3 { 6 } else { 2 };
+                // The 8x8 lists are sent only with the 8x8 transform.
+                let count = match (transform_8x8, chroma_idc) {
+                    (false, _) => 6,
+                    (true, 3) => 12,
+                    (true, _) => 8,
+                };
                 for i in 0..count {
                     if r.flag()? {
                         skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;

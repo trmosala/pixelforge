@@ -570,3 +570,47 @@ fn pyramid_fixtures_have_reference_b_frames() {
         assert!(plain_b > 0, "{name}: non-reference B-frames");
     }
 }
+
+/// The bytes of a parameter set written as bits, with rbsp_stop_one_bit.
+fn rbsp(bits: &str) -> Vec<u8> {
+    let mut bits: Vec<u8> = bits.bytes().filter(|b| *b != b' ').collect();
+    bits.push(b'1');
+    bits.resize(bits.len().next_multiple_of(8), b'0');
+    let bytes = bits.chunks(8);
+    bytes
+        .map(|c| c.iter().fold(0, |byte, b| byte << 1 | (b - b'0')))
+        .collect()
+}
+
+#[test]
+fn a_pps_without_the_8x8_transform_has_six_scaling_lists() {
+    // Six absent lists, then second_chroma_qp_index_offset 2.
+    let pps = rbsp("1 1 0 0 1 1 1 0 00 1 1 1 0 0 0  0 1 000000 00100");
+    let pps = crate::decoder::h264::parser::parse_pps(&pps, |_| Some(1)).unwrap();
+    assert!(pps.pic_scaling_matrix_present_flag && !pps.transform_8x8_mode_flag);
+    assert_eq!(
+        (
+            pps.chroma_qp_index_offset,
+            pps.second_chroma_qp_index_offset
+        ),
+        (0, 2)
+    );
+}
+
+#[test]
+fn sps_values_above_their_range_are_errors() {
+    let head = "01000010 00000000 00011110 1";
+    for wrong in [
+        // log2_max_frame_num_minus4 13, log2_max_pic_order_cnt_lsb_minus4 13, and a cycle
+        // of 256 pictures.
+        "0001110".into(),
+        "1 1 0001110".into(),
+        format!("1 010 1 1 1 {}{:b}", "0".repeat(8), 257),
+    ] {
+        let sps = rbsp(&format!("{head} {wrong} {}", "1".repeat(300)));
+        let error = crate::decoder::h264::parser::parse_sps(&sps)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("above"), "{error}");
+    }
+}

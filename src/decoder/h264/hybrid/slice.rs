@@ -92,8 +92,10 @@ pub(super) struct SliceInfo {
     pub chroma: usize,
     /// Luma and chroma.
     pub bit_depth: [u32; 2],
-    /// In macroblocks. `size` is that of the picture.
+    /// In macroblocks. `size` is that of the picture, and `end` is where the next slice
+    /// starts.
     pub first: usize,
+    pub end: usize,
     pub width: usize,
     pub size: usize,
     pub reference_count: [u32; 2],
@@ -110,6 +112,7 @@ pub(super) struct SliceInfo {
 enum Failure {
     Bits,
     Address,
+    Short,
     Range,
     End,
 }
@@ -345,6 +348,9 @@ pub(super) fn parse<const CHECK: bool>(
         true => parser.slice_cabac(cancelled),
         false => parser.slice_cavlc(cancelled),
     };
+    if finished && parser.address < info.end {
+        parser.fail(Failure::Short);
+    }
     let failure = parser.failure.map(|f| invalid(info, parser.address, f));
     out.symbols = match info.cabac {
         true => parser.arithmetic.bins,
@@ -360,7 +366,8 @@ pub(super) fn parse<const CHECK: bool>(
 fn invalid(info: &SliceInfo, address: usize, failure: Failure) -> PixelForgeError {
     let reason = match failure {
         Failure::Bits => "an invalid code, or the data ran out",
-        Failure::Address => "more macroblocks than the picture has",
+        Failure::Address => "it runs past the next slice or the end of the picture",
+        Failure::Short => "it ends before the next slice or the end of the picture",
         Failure::Range => "a value out of range",
         Failure::End => "it does not end at the last bit of the slice",
     };
@@ -407,7 +414,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
         value
     }
 
-    /// ue(v), 9.1. Codes longer than 49 bits are refused.
+    /// ue(v), 9.1. Codes longer than 49 bits are refused: no element here is so large.
     fn ue(&mut self) -> u32 {
         let zeros = self.peek().leading_zeros();
         if zeros > 24 {
@@ -429,6 +436,17 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
     }
 
     // ---- bins ----
+
+    /// Start the arithmetic decoder at the current position, which is a byte's.
+    fn start_arithmetic(&mut self) {
+        let bins = self.arithmetic.bins;
+        self.arithmetic = Arithmetic::start(self.data, self.at / 8);
+        self.arithmetic.bins = bins;
+        // 9.3.1.2 forbids the offsets 510 and 511.
+        if self.arithmetic.value >> self.arithmetic.ahead >= 510 {
+            self.fail(Failure::Range);
+        }
+    }
 
     #[inline(always)]
     fn bin(&mut self, context: usize) -> u32 {
@@ -685,6 +703,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
         let mut arithmetic = self.arithmetic;
         let states = &mut self.states;
         let mut sum = self.checksum;
+        let limit = level_limit(self.info, at);
         macro_rules! bin {
             ($context:expr) => {
                 arithmetic.bin::<CHECK>(data, states, $context)
@@ -778,7 +797,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             }
             let sign = arithmetic.bypass::<CHECK>(data);
             mix!(level << 1 | sign);
-            failed |= level > MOST_LEVEL;
+            failed |= level >= limit + sign;
             let value = (level ^ sign.wrapping_neg()).wrapping_add(sign);
             *word = value << LEVEL_SHIFT | (at + u32::from(place));
         }
@@ -813,10 +832,12 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             let sign = (signs >> (ones - 1 - i)) & 1;
             *level = 1u32.wrapping_sub(2 * sign);
         }
+        let limit = level_limit(self.info, at);
         let mut suffix_length = u32::from(total > 10 && ones < 3);
         for i in ones..total {
             let prefix = self.peek().leading_zeros();
-            if prefix > 24 {
+            // 25 is the longest that a level of 14 bits needs.
+            if prefix > 25 {
                 self.fail(Failure::Bits);
                 return total as u8;
             }
@@ -840,7 +861,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             // Abs( levelVal ) is ( levelCode + 2 ) >> 1 for either sign.
             let magnitude = (code + 2) >> 1;
             let sign = code & 1;
-            if magnitude > MOST_LEVEL {
+            if magnitude >= limit + sign {
                 self.fail(Failure::Range);
             }
             levels[i & 15] = (magnitude ^ sign.wrapping_neg()).wrapping_add(sign);
@@ -1101,6 +1122,10 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             if !self.info.cabac {
                 let code = self.ue();
                 self.mix(code);
+                // -8192 to 8191.75 (7.4.5.1) in quarter samples. An odd code is positive.
+                if code.div_ceil(2) + (code & 1) > 1 << 15 {
+                    self.fail(Failure::Range);
+                }
                 continue;
             }
             // Table 9-39, ctxIdxOffset 40 and 47; UEG3 with uCoff 9 and a sign.
@@ -1134,6 +1159,9 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
                 }
                 let sign = self.arithmetic.bypass::<CHECK>(self.data);
                 self.mix(value << 1 | sign);
+                if value >= (1 << 15) + sign {
+                    self.fail(Failure::Range);
+                }
             }
             for row in self.mvd[i].chunks_mut(4).skip(y).take(h) {
                 row[x..x + w].fill(value.min(33) as u8);
@@ -1295,9 +1323,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             self.fail(Failure::Bits);
         }
         if self.info.cabac {
-            let bins = self.arithmetic.bins;
-            self.arithmetic = Arithmetic::start(self.data, self.at / 8);
-            self.arithmetic.bins = bins;
+            self.start_arithmetic();
         }
         // A neighbour sees every block of it as coded, with 16 coefficients.
         self.record.kind = MacroblockKind::Pcm;
@@ -1415,6 +1441,10 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
                 self.record.intra_16x16_mode = index & 3;
                 let luma = if index >= 12 { 15 } else { 0 };
                 self.record.coded_block_pattern = luma | ((index >> 2) % 3) << 4;
+                // 7.4.5: without chroma blocks of their own there is no pattern for them.
+                if matches!(self.info.chroma, 0 | 3) && self.record.coded_block_pattern > 15 {
+                    return self.fail(Failure::Range);
+                }
             } else {
                 self.flags = INTRA_NXN;
                 self.record.kind = MacroblockKind::Intra4x4;
@@ -1521,7 +1551,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
 
     fn slice_cabac(&mut self, cancelled: &AtomicBool) -> bool {
         self.states = tables::initial_states(self.info.context_variant, self.info.qp);
-        self.arithmetic = Arithmetic::start(self.data, self.at / 8);
+        self.start_arithmetic();
         // mb_skip_flag has a context set for P slices and one for B.
         let skip = match self.info.kind {
             Kind::I => None,
@@ -1532,7 +1562,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             if self.stopped(cancelled) {
                 return false;
             }
-            if self.address >= self.info.size {
+            if self.address >= self.info.end {
                 self.fail(Failure::Address);
                 return true;
             }
@@ -1572,13 +1602,16 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
         loop {
             if self.info.kind != Kind::I {
                 let skipped = self.ue() as usize;
-                if skipped > self.info.size - self.address {
+                if skipped > self.info.end - self.address {
                     self.fail(Failure::Address);
                 }
                 if self.failure.is_some() {
                     return true;
                 }
                 for _ in 0..skipped {
+                    if self.stopped(cancelled) {
+                        return false;
+                    }
                     self.skip_macroblock();
                 }
                 if skipped > 0 && self.at >= self.end {
@@ -1588,7 +1621,7 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             if self.stopped(cancelled) {
                 return false;
             }
-            if self.address >= self.info.size {
+            if self.address >= self.info.end {
                 self.fail(Failure::Address);
                 return true;
             }
@@ -1610,6 +1643,123 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
     }
 }
 
-/// The largest magnitude the 22 bits of a level hold with either sign: one more than any
-/// depth up to 14 bits allows (8.5.10) in a positive one.
-const MOST_LEVEL: u32 = (1 << 21) - 1;
+/// 2^(7 + bitDepth) for the component of the block at `at`: a level is from minus that to
+/// one below it (8.5.6 to 8.5.11), which at 14 bits is what its 22 bits hold.
+fn level_limit(info: &SliceInfo, at: u32) -> u32 {
+    1 << (7 + info.bit_depth[usize::from(at >= 256)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slice of 16x16 macroblocks from the first bit of its data, written as bits.
+    fn run(info: &SliceInfo, bits: &str, cancelled: bool) -> Result<bool> {
+        // rbsp_stop_one_bit, then bytes that need no emulation prevention.
+        let mut bits: Vec<u8> = bits.bytes().filter(|b| *b != b' ').collect();
+        bits.push(b'1');
+        bits.resize(bits.len().next_multiple_of(8), b'0');
+        let rbsp = bits
+            .chunks(8)
+            .map(|c| c.iter().fold(0, |byte, b| byte << 1 | (b - b'0')));
+        let (mut payload, mut zeros) = (Vec::new(), 0);
+        for byte in rbsp {
+            if zeros == 2 && byte < 4 {
+                payload.push(3);
+                zeros = 0;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            payload.push(byte);
+        }
+        let mut out = SliceSymbols::default();
+        let cancelled = AtomicBool::new(cancelled);
+        parse::<true>(info, &payload, &mut Vec::new(), &mut out, &cancelled)
+    }
+    fn info(kind: Kind, chroma: usize, depth: u32, macroblocks: usize) -> SliceInfo {
+        SliceInfo {
+            cabac: false,
+            kind,
+            transform_8x8: false,
+            direct_8x8_inference: true,
+            constrained_intra_pred: false,
+            chroma,
+            bit_depth: [depth; 2],
+            first: 0,
+            end: macroblocks,
+            width: 1,
+            size: macroblocks,
+            reference_count: [1; 2],
+            qp: 26,
+            chroma_qp_offset: [0; 2],
+            context_variant: 0,
+            start_bit: 0,
+        }
+    }
+    fn ue(value: u32) -> String {
+        let bits = format!("{:b}", value + 1);
+        "0".repeat(bits.len() - 1) + &bits
+    }
+
+    #[test]
+    fn a_level_has_the_range_of_its_depth() {
+        // An Intra_16x16 macroblock whose only level is its DC: mb_type 1, mb_qp_delta 0,
+        // coeff_token for one coefficient, the level, total_zeros 0.
+        let parsed = |level: i32, depth| {
+            let code = 2 * level.unsigned_abs() - 2 + u32::from(level < 0) - 2;
+            let (prefix, first) = (16..=25)
+                .map(|p| (p, 30 + (1 << (p - 3)) - 4096))
+                .rfind(|(_, first)| *first <= code)
+                .unwrap();
+            let suffix = format!("{:0w$b}", code - first, w = prefix - 3);
+            let level = format!("{}1{suffix}", "0".repeat(prefix));
+            run(
+                &info(Kind::I, 0, depth, 1),
+                &format!("010 1 000101 {level} 1"),
+                false,
+            )
+        };
+        for depth in [8, 10, 14] {
+            let limit = 1 << (7 + depth);
+            assert!(parsed(limit - 1, depth).is_ok(), "{depth}");
+            assert!(parsed(-limit, depth).is_ok(), "{depth}");
+            assert!(parsed(limit, depth).is_err(), "{depth}");
+            assert!(parsed(-limit - 1, depth).is_err(), "{depth}");
+        }
+    }
+
+    #[test]
+    fn a_motion_vector_difference_has_its_range() {
+        // mb_skip_run 0, P_L0_16x16, the two differences, coded_block_pattern 0.
+        let parsed = |code| {
+            let bits = format!("1 1 {} 1 {}", ue(code), ue(0));
+            run(&info(Kind::P, 0, 8, 1), &bits, false)
+        };
+        assert!(parsed(65533).is_ok() && parsed(65536).is_ok());
+        assert!(parsed(65535).is_err() && parsed(65537).is_err());
+    }
+
+    #[test]
+    fn a_pattern_for_chroma_needs_chroma_blocks() {
+        // I_16x16_0_1_0, whose pattern says chroma DC follows.
+        assert!(run(&info(Kind::I, 3, 8, 1), &ue(5), false).is_err());
+    }
+
+    #[test]
+    fn a_skip_run_stops_when_cancelled_and_at_the_next_slice() {
+        let slice = info(Kind::P, 1, 8, 100);
+        assert!(run(&slice, &ue(100), false).unwrap());
+        assert!(!run(&slice, &ue(100), true).unwrap());
+        assert!(run(&slice, &ue(99), false).is_err());
+        assert!(run(&slice, &ue(101), false).is_err());
+    }
+
+    #[test]
+    fn a_forbidden_arithmetic_offset_is_an_error() {
+        let slice = SliceInfo {
+            cabac: true,
+            ..info(Kind::I, 1, 8, 1)
+        };
+        let error = run(&slice, &"1".repeat(400), false).unwrap_err();
+        assert!(error.to_string().contains("out of range"), "{error}");
+    }
+}

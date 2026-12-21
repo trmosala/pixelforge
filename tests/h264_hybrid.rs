@@ -184,6 +184,27 @@ fn a_picture_that_fails_leaves_the_others() {
 }
 
 #[test]
+fn slices_out_of_order_are_refused_at_submission() {
+    let unit = access_units(stream("h264_hybrid/high422_10_intra_cabac"))[0];
+    let starts: Vec<usize> = (0..unit.len() - 3)
+        .filter(|&i| unit[i..].starts_with(&[0, 0, 1]) && matches!(unit[i + 3] & 31, 1 | 5))
+        .collect();
+    assert_eq!(starts.len(), 2);
+    let (head, first, second) = (
+        &unit[..starts[0]],
+        &unit[starts[0]..starts[1]],
+        &unit[starts[1]..],
+    );
+    for slices in [&[second, first][..], &[first, first], &[second]] {
+        let picture = [&[head], slices].concat().concat();
+        assert!(matches!(
+            decoder(false).submit(&picture),
+            Err(PixelForgeError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
 fn a_reset_drops_what_is_queued_and_keeps_the_parameter_sets() {
     let units = access_units(stream("base"));
     let mut decoder = decoder(true);

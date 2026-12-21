@@ -146,9 +146,25 @@ impl EntropyDecoder {
                 _ => {}
             }
         }
-        let Some((first, _)) = slices.first() else {
-            return Err(invalid("H.264 access unit without a slice"));
+        // Every slice ends where the next one starts, so that none can write more than its
+        // own part of the picture.
+        let mut end = match slices.first() {
+            Some((first, _)) => first.size,
+            None => return Err(invalid("H.264 access unit without a slice")),
         };
+        for (slice, _) in slices.iter_mut().rev() {
+            if slice.first >= end {
+                return Err(invalid(
+                    "H.264 picture: its slices are not in the order of their macroblocks",
+                ));
+            }
+            slice.end = end;
+            end = slice.first;
+        }
+        if end != 0 {
+            return Err(invalid("H.264 picture: its first slice is missing"));
+        }
+        let (first, _) = &slices[0];
         let picture = Picture {
             key,
             cabac: first.cabac,
@@ -168,25 +184,9 @@ impl EntropyDecoder {
     /// Wait for the oldest queued picture. None when nothing is queued.
     pub fn receive(&mut self) -> Option<Result<Picture>> {
         let (mut picture, ticket) = self.pending.pop_front()?;
-        Some(ticket.wait().and_then(|slices| {
-            let mut address = 0;
-            for slice in &slices {
-                if slice.first_macroblock != address {
-                    return Err(invalid(format!(
-                        "H.264 picture: a slice starts at macroblock {} after {address} macroblocks",
-                        slice.first_macroblock
-                    )));
-                }
-                address += slice.macroblocks.len() as u32;
-            }
-            let size = picture.width * picture.height;
-            if address != size {
-                return Err(invalid(format!(
-                    "H.264 picture: its slices hold {address} macroblocks, not {size}"
-                )));
-            }
+        Some(ticket.wait().map(|slices| {
             picture.slices = slices;
-            Ok(picture)
+            picture
         }))
     }
 
@@ -236,6 +236,16 @@ impl Headers {
             return Err(unsupported("redundant pictures"));
         }
         let (header, mut r, active) = parser::parse_slice_header_reader(nal, sps, pps)?;
+        let used = match header.slice_type {
+            SliceType::P => 1,
+            SliceType::B => 2,
+            _ => 0,
+        };
+        if active[..used].iter().any(|minus1| *minus1 > 15) {
+            return Err(invalid(
+                "H.264 slice header: more than 16 active references in a frame",
+            ));
+        }
         let kind = match header.slice_type {
             SliceType::P => Kind::P,
             SliceType::B => Kind::B,
@@ -302,6 +312,8 @@ impl Headers {
             first: header.first_mb_in_slice as usize,
             width: width as usize,
             size: size as usize,
+            // Of the picture, until the next slice is known.
+            end: size as usize,
             reference_count: active.map(|minus1| minus1 + 1),
             qp: qp as i32,
             chroma_qp_offset,
