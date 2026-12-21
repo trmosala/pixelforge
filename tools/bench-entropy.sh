@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The H.264 entropy spike's timing runs: FFmpeg's whole decode and upload against the
-# entropy pass alone, interleaved, with a record of what else the machine was doing.
+# The timing runs of the H.264 and H.265 entropy spikes: FFmpeg's whole decode and upload
+# against the entropy pass alone, interleaved, with a record of what else the machine was doing.
 #
-# usage: bench-h264-entropy.sh OUT GPU_BIN CPU_BIN CLIP.264...
-#   GPU_BIN  h264_entropy built without features
-#   CPU_BIN  h264_entropy built with `--features ffmpeg`
+# usage: bench-entropy.sh OUT GPU_BIN CPU_BIN CLIP...
+#   GPU_BIN  h264_entropy or h265_entropy, for the clips, built without features
+#   CPU_BIN  the same built with `--features ffmpeg`
 #   RUNS (5) rounds per clip. A round is CONFIGS, in order
 #   CONFIGS ("cpu:16 cpu:32 gpu:1 gpu:4 gpu:8") side and FFmpeg threads or pictures in flight
 #   GATE_SECONDS (900) how long to wait for an idle machine before each run
@@ -18,7 +18,7 @@
 # A desktop session can keep the GPU above 5% for as long as it draws. Once everything but
 # the GPU has been quiet for three samples the gate waits GPU_GATE_SECONDS more, then lets
 # the run go, marked "NOT IDLE" with the GPU's reading. `.pmon.txt` has what each process
-# did on the GPU during the run. `bench-h264-entropy-summary.py OUT` reads the result.
+# did on the GPU during the run. `bench-entropy-summary.py OUT` reads the result.
 set -u
 out=$1 gpu=$2 cpu=$3
 shift 3
@@ -80,7 +80,7 @@ snapshot() {
 }
 
 for clip in "$@"; do
-    name=$(basename "$clip" .264)
+    name=$(basename "${clip%.*}")
     for run in $(seq "${RUNS:-5}"); do
         if [ -n "${LOCK:-}" ]; then
             exec 9>>"$LOCK"

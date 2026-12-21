@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summarize a bench-h264-entropy.sh directory and read the three gates of the spike.
+"""Summarize a bench-entropy.sh directory and read the three gates of the spike.
 
-usage: bench-h264-entropy-summary.py OUT [CLIP...]   (default: every clip found)
+usage: bench-entropy-summary.py OUT [CLIP...]   (default: every clip found)
 
 A clip's frame rate is the number after its line count and "p" in its name, as in
 `intra422-2160p30-cabac`.
@@ -11,10 +11,10 @@ A's planes-ready time at its better thread count, and take the key picture laten
 the runs with one picture in flight on the 2160-line clips. A's elapsed time per picture
 is printed beside its planes-ready time and decides nothing.
 
-The verdict is the protocol's only for its six clips, five runs of each of the five
-configurations, every run started idle and exited 0. Anything less (fewer clips, RUNS set
-to another number of rounds, a run that was not idle) prints the bands as measured, and the
-last line says what is missing.
+The verdict is the protocol's only for all its clips (six of H.264, or eight of H.265), five
+runs of each of the five configurations, every run started idle and exited 0. Anything less
+(fewer clips, RUNS set to another number of rounds, a run that was not idle) prints the bands
+as measured, and the last line says what is missing.
 """
 import glob
 import json
@@ -54,9 +54,12 @@ bands = []
 notes = []
 RUNS = int(os.environ.get("RUNS", 5))
 CONFIGS = ["cpu16", "cpu32", "gpu1", "gpu4", "gpu8"]
-# The clips of the protocol note of 2026-12-08.
-PROTOCOL = ["intra422-1080p60-cabac", "intra422-1080p60-cavlc-10slices", "intra422-2160p30-cabac",
-            "intra422-2160p30-cavlc-8slices", "longgop10-1080p60", "longgop10-2160p30"]
+# The clips of the protocol notes: H.264's of 2026-12-08 and H.265's of 2026-12-21.
+H265 = [f"{kind}422-{size}-{wpp}" for kind in ("intra", "longgop") for size in ("1080p60", "2160p30")
+        for wpp in ("wpp", "nowpp")]
+H264 = ["intra422-1080p60-cabac", "intra422-1080p60-cavlc-10slices", "intra422-2160p30-cabac",
+        "intra422-2160p30-cavlc-8slices", "longgop10-1080p60", "longgop10-2160p30"]
+PROTOCOL = H265 if set(clips) & set(H265) else H264
 missing = [f"no runs of {clip}" for clip in PROTOCOL if clip not in clips]
 if RUNS != 5:
     missing.append(f"{RUNS} rounds, where the protocol has 5")
