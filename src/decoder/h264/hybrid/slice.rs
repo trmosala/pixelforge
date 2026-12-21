@@ -1741,7 +1741,8 @@ mod tests {
     #[test]
     fn a_pattern_for_chroma_needs_chroma_blocks() {
         // I_16x16_0_1_0, whose pattern says chroma DC follows.
-        assert!(run(&info(Kind::I, 3, 8, 1), &ue(5), false).is_err());
+        let error = run(&info(Kind::I, 3, 8, 1), &ue(5), false).unwrap_err();
+        assert!(error.to_string().contains("out of range"), "{error}");
     }
 
     #[test]
