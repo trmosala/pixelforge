@@ -2,6 +2,7 @@
 //! `spec_tables.rs`, and the coefficient scans.
 
 use super::spec_tables::*;
+use crate::decoder::h264::parser::{Pps, ScalingList, Sps};
 use std::sync::LazyLock;
 
 /// ctxIdxOffset of coded_block_flag, significant_coeff_flag, last_significant_coeff_flag
@@ -138,6 +139,120 @@ pub(super) static SCAN_LUMA_DC: [u8; 16] = of_blocks(zigzag(4));
 /// ChromaDCLevel of 4:2:0 (8-304) and of 4:2:2 (8-305).
 pub(super) static SCAN_CHROMA_DC_420: [u8; 4] = of_blocks([0, 1, 16, 17]);
 pub(super) static SCAN_CHROMA_DC_422: [u8; 8] = of_blocks([0, 16, 1, 32, 48, 17, 33, 49]);
+
+/// Default_4x4_Intra and Default_4x4_Inter (Table 7-3), in zig-zag order.
+const DEFAULT_4X4: [[u8; 16]; 2] = [
+    [
+        6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+    ],
+    [
+        10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+    ],
+];
+/// Default_8x8_Intra and Default_8x8_Inter (Table 7-4), in zig-zag order.
+const DEFAULT_8X8: [[u8; 64]; 2] = [
+    [
+        6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, 23, 23, 23, 23, 23, 25, 25,
+        25, 25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31,
+        31, 31, 31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+    ],
+    [
+        9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, 21, 21, 21, 21, 21, 22, 22,
+        22, 22, 22, 22, 22, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27,
+        27, 27, 27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+    ],
+];
+
+/// The twelve scaling lists of a picture, each in zig-zag order (Table 7-2).
+pub(super) type Scaling = [[u8; 64]; 12];
+
+/// The scaling lists a picture parameter set puts in force (7.4.2.1.1, 7.4.2.2).
+pub(super) fn scaling(sps: &Sps, pps: &Pps) -> Scaling {
+    // An absent list is `first` for the first of its kind, and else the one before it.
+    let fill = |lists: &[ScalingList; 12], first: &dyn Fn(usize) -> [u8; 64]| {
+        let mut out = [[16; 64]; 12];
+        for i in 0..12 {
+            // The 8x8 lists alternate intra and inter; the 4x4 ones come three and three.
+            let before = if i < 6 { 1 } else { 2 };
+            out[i] = match lists[i] {
+                ScalingList::Coded(list) => list,
+                ScalingList::Default => default_list(i),
+                ScalingList::Absent if matches!(i, 0 | 3 | 6 | 7) => first(i),
+                ScalingList::Absent => out[i - before],
+            };
+        }
+        out
+    };
+    let sequence = match sps.seq_scaling_matrix_present_flag {
+        true => fill(&sps.scaling_lists, &default_list),
+        false => [[16; 64]; 12],
+    };
+    // Fall-back rule set B is the sequence's list, and applies only where it has lists.
+    match (
+        pps.pic_scaling_matrix_present_flag,
+        sps.seq_scaling_matrix_present_flag,
+    ) {
+        (true, true) => fill(&pps.scaling_lists, &|i| sequence[i]),
+        (true, false) => fill(&pps.scaling_lists, &default_list),
+        (false, _) => sequence,
+    }
+}
+fn default_list(i: usize) -> [u8; 64] {
+    let mut out = [0; 64];
+    match i {
+        0..6 => out[..16].copy_from_slice(&DEFAULT_4X4[i / 3]),
+        _ => out = DEFAULT_8X8[i % 2],
+    }
+    out
+}
+
+/// Words of one qP % 6 in [`level_scale`]: six 4x4 lists and six 8x8 lists.
+const SCALES: usize = 6 * 16 + 6 * 64;
+pub(super) const LEVEL_SCALE: usize = 6 * SCALES;
+
+/// LevelScale4x4 and LevelScale8x8 (8.5.9): by qP % 6, then by list, then by row and column.
+pub(super) fn level_scale(scaling: &Scaling) -> [u32; LEVEL_SCALE] {
+    /// (8-315) and (8-318).
+    const V4: [[u32; 3]; 6] = [
+        [10, 16, 13],
+        [11, 18, 14],
+        [13, 20, 16],
+        [14, 23, 18],
+        [16, 25, 20],
+        [18, 29, 23],
+    ];
+    const V8: [[u32; 6]; 6] = [
+        [20, 18, 32, 19, 25, 24],
+        [22, 19, 35, 21, 28, 26],
+        [26, 23, 42, 24, 33, 31],
+        [28, 25, 45, 26, 35, 33],
+        [32, 28, 51, 30, 40, 38],
+        [36, 32, 58, 34, 46, 43],
+    ];
+    let mut out = [0; LEVEL_SCALE];
+    for (m, out) in out.chunks_mut(SCALES).enumerate() {
+        for (list, weights) in scaling.iter().enumerate() {
+            let (start, side, scan) = match list < 6 {
+                true => (16 * list, 4, &SCAN_4X4[..]),
+                false => (96 + 64 * (list - 6), 8, &SCAN_8X8[..]),
+            };
+            for (&place, &weight) in scan.iter().zip(weights) {
+                let (i, j) = (usize::from(place) / 16, usize::from(place) % 16);
+                let v = match (side, i % 2, j % 2) {
+                    (4, 0, 0) => V4[m][0],
+                    (4, 1, 1) => V4[m][1],
+                    (4, ..) => V4[m][2],
+                    (_, 1, 1) => V8[m][1],
+                    (_, 0, 0) => V8[m][[0, 4, 4, 2][i % 4 + j % 4 / 2]],
+                    _ if i % 4 == 0 || j % 4 == 0 => V8[m][3],
+                    _ => V8[m][5],
+                };
+                out[start + side * i + j] = u32::from(weight) * v;
+            }
+        }
+    }
+    out
+}
 
 /// QPC as a function of qPI (Table 8-15) from 30 up; below that they are equal.
 const CHROMA_QP: [u8; 22] = [
@@ -317,5 +432,48 @@ mod tests {
         assert_eq!(chroma_qp(43, 0, 12), 37 + 12);
         assert_eq!(chroma_qp(-12, -3, 12), 0);
         assert_eq!(chroma_qp(51, 12, 12), 39 + 12);
+    }
+
+    #[test]
+    fn absent_scaling_lists_fall_back() {
+        let coded = |v| ScalingList::Coded([v; 64]);
+        let mut sps = Sps::default();
+        let mut pps = Pps::default();
+        assert_eq!(scaling(&sps, &pps), [[16; 64]; 12]);
+        // Lists of the picture alone: rule set A, the default lists.
+        pps.pic_scaling_matrix_present_flag = true;
+        pps.scaling_lists[1] = coded(40);
+        pps.scaling_lists[7] = coded(50);
+        pps.scaling_lists[10] = ScalingList::Default;
+        let lists = scaling(&sps, &pps);
+        assert_eq!(lists[0], default_list(0));
+        assert_eq!((lists[1], lists[2]), ([40; 64], [40; 64]));
+        assert_eq!((lists[3], lists[5]), (default_list(3), default_list(3)));
+        assert_eq!((lists[6], lists[8]), (default_list(6), default_list(6)));
+        assert_eq!(
+            (lists[7], lists[9], lists[11]),
+            ([50; 64], [50; 64], [50; 64])
+        );
+        assert_eq!(lists[10], default_list(6));
+        // With lists of the sequence, rule set B: its first of each kind.
+        sps.seq_scaling_matrix_present_flag = true;
+        sps.scaling_lists[0] = coded(20);
+        sps.scaling_lists[2] = coded(22);
+        sps.scaling_lists[6] = coded(26);
+        let lists = scaling(&sps, &pps);
+        assert_eq!(
+            (lists[0], lists[1], lists[2]),
+            ([20; 64], [40; 64], [40; 64])
+        );
+        assert_eq!((lists[3], lists[6]), (default_list(3), [26; 64]));
+        assert_eq!((lists[8], lists[10]), ([26; 64], default_list(6)));
+        // Without lists of the picture the sequence's hold.
+        pps.pic_scaling_matrix_present_flag = false;
+        let lists = scaling(&sps, &pps);
+        assert_eq!(
+            (lists[0], lists[1], lists[2]),
+            ([20; 64], [20; 64], [22; 64])
+        );
+        assert_eq!((lists[7], lists[8]), (default_list(7), [26; 64]));
     }
 }

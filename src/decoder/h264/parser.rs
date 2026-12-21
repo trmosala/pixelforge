@@ -105,6 +105,7 @@ pub struct Sps {
     pub bit_depth_chroma_minus8: u8,
     pub qpprime_y_zero_transform_bypass_flag: bool,
     pub seq_scaling_matrix_present_flag: bool,
+    pub scaling_lists: [ScalingList; 12],
     pub log2_max_frame_num_minus4: u8,
     pub pic_order_cnt_type: u8,
     pub log2_max_pic_order_cnt_lsb_minus4: u8,
@@ -289,10 +290,36 @@ impl Sps {
     }
 }
 
-fn skip_scaling_list(r: &mut BitReader, size: usize) -> Result<()> {
+/// One scaling_list( ) of a parameter set.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum ScalingList {
+    /// Not sent: a fall-back rule of Table 7-2 names it.
+    #[default]
+    Absent,
+    /// UseDefaultScalingMatrixFlag.
+    Default,
+    /// In zig-zag order. A 4x4 list has 16 entries.
+    Coded([u8; 64]),
+}
+
+/// The scaling lists of a parameter set, in the order of Table 7-2. `count` of them have
+/// their present flag in the stream.
+fn parse_scaling_lists(r: &mut BitReader, count: usize) -> Result<[ScalingList; 12]> {
+    let mut lists = [ScalingList::Absent; 12];
+    for (i, list) in lists.iter_mut().enumerate().take(count) {
+        if r.flag()? {
+            *list = parse_scaling_list(r, if i < 6 { 16 } else { 64 })?;
+        }
+    }
+    Ok(lists)
+}
+
+fn parse_scaling_list(r: &mut BitReader, size: usize) -> Result<ScalingList> {
+    let mut list = [0; 64];
     let mut last_scale = 8i32;
     let mut next_scale = 8i32;
-    for _ in 0..size {
+    let mut default = false;
+    for (j, entry) in list.iter_mut().enumerate().take(size) {
         if next_scale != 0 {
             let delta = r.se()?;
             if !(-128..=127).contains(&delta) {
@@ -301,12 +328,17 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Result<()> {
                 )));
             }
             next_scale = (last_scale + delta + 256) % 256;
+            default = j == 0 && next_scale == 0;
         }
         if next_scale != 0 {
             last_scale = next_scale;
         }
+        *entry = last_scale as u8;
     }
-    Ok(())
+    Ok(match default {
+        true => ScalingList::Default,
+        false => ScalingList::Coded(list),
+    })
 }
 
 /// Parse an SPS NAL payload (EBSP, after the NAL header byte).
@@ -343,11 +375,7 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.seq_scaling_matrix_present_flag = r.flag()?;
         if sps.seq_scaling_matrix_present_flag {
             let count = if sps.chroma_format_idc == 3 { 12 } else { 8 };
-            for i in 0..count {
-                if r.flag()? {
-                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
-                }
-            }
+            sps.scaling_lists = parse_scaling_lists(&mut r, count)?;
         }
     }
 
@@ -533,6 +561,7 @@ pub struct Pps {
     pub redundant_pic_cnt_present_flag: bool,
     pub transform_8x8_mode_flag: bool,
     pub pic_scaling_matrix_present_flag: bool,
+    pub scaling_lists: [ScalingList; 12],
     pub second_chroma_qp_index_offset: i8,
 }
 
@@ -573,6 +602,7 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
         // Distinguish real data from the RBSP stop bit: the stop bit is a `1`
         // followed only by zero padding. If everything after this flag fails to
         // parse, treat it as the stop bit.
+        let mut lists = [ScalingList::Absent; 12];
         let mut tail = || -> Result<(bool, bool, i8)> {
             let scaling = r.flag()?;
             if scaling {
@@ -583,11 +613,7 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
                     (true, 3) => 12,
                     (true, _) => 8,
                 };
-                for i in 0..count {
-                    if r.flag()? {
-                        skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
-                    }
-                }
+                lists = parse_scaling_lists(&mut r, count)?;
             }
             let second_offset = r.se()? as i8;
             Ok((transform_8x8, scaling, second_offset))
@@ -595,6 +621,7 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
         if let Ok((t8, scaling, second)) = tail() {
             pps.transform_8x8_mode_flag = t8;
             pps.pic_scaling_matrix_present_flag = scaling;
+            pps.scaling_lists = lists;
             pps.second_chroma_qp_index_offset = second;
         }
     }

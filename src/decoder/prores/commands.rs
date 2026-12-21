@@ -73,6 +73,14 @@ impl Commands {
         Ok(point)
     }
 
+    /// Whether the last submission has completed.
+    pub fn completed(&self) -> Result<bool> {
+        match unsafe { self.ctx.device().get_fence_status(self.fence) } {
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(PixelForgeError::DeviceLost),
+            status => status.map_err(PixelForgeError::vk("vkGetFenceStatus")),
+        }
+    }
+
     pub fn wait(&self) -> Result<()> {
         unsafe {
             match self

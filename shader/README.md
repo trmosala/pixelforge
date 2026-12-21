@@ -1,6 +1,7 @@
 # PixelForge Shaders
 
-Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding.
+Precompiled Vulkan compute shaders for color conversion, ProRes and DNx decoding,
+and the reconstruction half of the hybrid H.264 decoder.
 
 ## Shaders
 
@@ -36,6 +37,20 @@ cargo test --test dnx -- --ignored --nocapture
 `-cpuflags 0` selects FFmpeg's C transform. Its x86 SIMD row pass saturates
 where C narrows to 16 bits, so the two differ in the few samples of a block
 that overflows, which only heavy synthetic noise produced here.
+
+**h264_hybrid.comp** — intra reconstruction for the hybrid H.264 decoder, whose
+entropy decoding is on the CPU: Rec. ITU-T H.264 clauses 8.3 and 8.5 for 4:2:0,
+4:2:2 and 4:4:4 at 8 and 10 bits. It is compiled three times, with `-DPASS=0` to
+`h264_residual.spv` (dequantizes and transforms every macroblock at once),
+`-DPASS=1` to `h264_intra.spv` (predicts one diagonal wave of macroblocks a
+dispatch) and `-DPASS=2` to `h264_output.spv` (writes the cropped planes). There is
+no deblocking filter yet, so its output is FFmpeg's under `-skip_loop_filter all`:
+
+```bash
+cargo run --release -p pixelforge-tools --bin decode_h264_hybrid -- intra.264 > planes.yuv
+ffmpeg -skip_loop_filter all -i intra.264 -f rawvideo reference.yuv
+cargo test --test h264_hybrid_intra -- --ignored
+```
 
 ## Decoding a ProRes fixture
 

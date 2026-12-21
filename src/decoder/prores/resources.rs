@@ -7,6 +7,63 @@ use crate::{
 };
 use ash::vk;
 
+/// Every queue family that can read a decoder's images: an adopted device's renderer may
+/// use another one than either pixelforge queue.
+pub(in crate::decoder) fn consumer_families(ctx: &VideoContext) -> Vec<u32> {
+    let properties = unsafe {
+        ctx.instance()
+            .get_physical_device_queue_family_properties(ctx.physical_device())
+    };
+    properties
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.queue_flags.intersects(
+                vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+            )
+        })
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+/// A compute pipeline from the bytes of a SPIR-V file. The caller destroys it.
+pub(in crate::decoder) fn create_compute_pipeline(
+    ctx: &VideoContext,
+    layout: vk::PipelineLayout,
+    bytes: &[u8],
+    specialization: &vk::SpecializationInfo,
+) -> Result<vk::Pipeline> {
+    let d = ctx.device();
+    let words: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    unsafe {
+        let module = d
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            .map_err(PixelForgeError::vk("vkCreateShaderModule"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .specialization_info(specialization)
+            .module(module)
+            .name(c"main");
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout);
+        let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+        d.destroy_shader_module(module, None);
+        Ok(result.map_err(|(partial, e)| {
+            for handle in partial {
+                d.destroy_pipeline(handle, None);
+            }
+            PixelForgeError::vulkan("vkCreateComputePipelines", e)
+        })?[0])
+    }
+}
+
 pub(in crate::decoder) struct Buffer {
     context: VideoContext,
     pub handle: vk::Buffer,
@@ -168,6 +225,36 @@ impl Upload {
             });
         }
         Ok(slot.as_mut().expect("initialized above"))
+    }
+
+    /// Copy `parts` one after another into the mapping, from its first word, and from there
+    /// to the start of `target`. `at` is where in the mapping they go, in words. Returns the
+    /// word after the last.
+    pub fn stage_parts<'a>(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        at: usize,
+        parts: impl IntoIterator<Item = &'a [u32]>,
+        target: &Buffer,
+    ) -> usize {
+        let mut end = at;
+        for part in parts {
+            assert!(end + part.len() <= self.buffer.count && end + part.len() - at <= target.count);
+            // As in `stage`: the slot is idle and the memory coherent.
+            unsafe {
+                let to = self.mapped.as_ptr().cast::<u32>().add(end);
+                std::ptr::copy_nonoverlapping(part.as_ptr(), to, part.len());
+            }
+            end += part.len();
+        }
+        if end > at {
+            let copy = vk::BufferCopy::default()
+                .src_offset(4 * at as u64)
+                .size(4 * (end - at) as u64);
+            let d = self.buffer.context.device();
+            unsafe { d.cmd_copy_buffer(cmd, self.buffer.handle, target.handle, &[copy]) };
+        }
+        end
     }
 
     pub fn stage(

@@ -1,6 +1,10 @@
 //! One command buffer, one descriptor set and the compute pipelines of a slot.
 
-use super::super::prores::{ProResPlane, commands::Commands};
+use super::super::prores::{
+    ProResPlane,
+    commands::Commands,
+    resources::{consumer_families, create_compute_pipeline},
+};
 use crate::{
     VideoContext,
     error::{PixelForgeError, Result},
@@ -21,25 +25,9 @@ pub(super) struct Pipeline {
 
 impl Pipeline {
     pub fn new(ctx: VideoContext) -> Result<Self> {
-        // An adopted device's renderer may use a family other than either
-        // pixelforge queue. Share with all families that can consume the images.
-        let properties = unsafe {
-            ctx.instance()
-                .get_physical_device_queue_family_properties(ctx.physical_device())
-        };
-        let families = properties
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                p.queue_flags.intersects(
-                    vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
-                )
-            })
-            .map(|(i, _)| i as u32)
-            .collect();
         let mut p = Self {
             commands: Commands::new(&ctx, ctx.compute_queue_family(), ctx.compute_queue())?,
-            families,
+            families: consumer_families(&ctx),
             descriptors: vk::DescriptorPool::null(),
             set_layout: vk::DescriptorSetLayout::null(),
             set: vk::DescriptorSet::null(),
@@ -107,32 +95,8 @@ impl Pipeline {
                     None,
                 )
                 .map_err(PixelForgeError::vk("vkCreatePipelineLayout"))?;
-            let make_pipeline = |bytes: &[u8]| -> Result<vk::Pipeline> {
-                let words: Vec<_> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u32::from_le_bytes)
-                    .collect();
-                let module = d
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                    .map_err(PixelForgeError::vk("vkCreateShaderModule"))?;
-                let stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main");
-                let info = vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(p.layout);
-                let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
-                d.destroy_shader_module(module, None);
-                Ok(result.map_err(|(partial, e)| {
-                    for handle in partial {
-                        d.destroy_pipeline(handle, None);
-                    }
-                    PixelForgeError::vulkan("vkCreateComputePipelines", e)
-                })?[0])
+            let make_pipeline = |bytes: &[u8]| {
+                create_compute_pipeline(&ctx, p.layout, bytes, &vk::SpecializationInfo::default())
             };
             p.entropy = make_pipeline(include_bytes!("../../../shader/dnx.spv"))?;
             p.idct[0] = make_pipeline(include_bytes!("../../../shader/dnx_idct.spv"))?;

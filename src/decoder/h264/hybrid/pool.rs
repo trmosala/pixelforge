@@ -95,14 +95,22 @@ impl Shared {
 /// The slices of one picture, being parsed.
 pub(super) struct Ticket {
     replies: mpsc::Receiver<Reply>,
+    received: Vec<Reply>,
     slices: usize,
 }
 
 impl Ticket {
+    /// Whether [`wait`](Self::wait) would return at once.
+    pub(super) fn ready(&mut self) -> bool {
+        self.received.extend(self.replies.try_iter());
+        self.received.len() == self.slices
+    }
+
     /// Wait for every slice. The error is that of the first slice, in the picture's order,
     /// that has one.
     pub(super) fn wait(self) -> Result<Vec<SliceSymbols>> {
-        let mut replies: Vec<Reply> = self.replies.iter().collect();
+        let mut replies = self.received;
+        replies.extend(self.replies.iter());
         replies.sort_by_key(|(index, _)| *index);
         let received = replies.len();
         let slices = replies.into_iter().map(|(_, slice)| slice);
@@ -164,6 +172,7 @@ impl Pool {
         }
         Ticket {
             replies,
+            received: Vec::with_capacity(count),
             slices: count,
         }
     }

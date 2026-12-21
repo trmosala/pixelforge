@@ -18,6 +18,15 @@ glslc -x glsl --target-env=vulkan1.1 -O \
 FILE_SIZE=$(stat -c%s "$SPV_PATH" 2>/dev/null || stat -f%z "$SPV_PATH" 2>/dev/null)
 echo "Written $FILE_SIZE bytes to $SPV_PATH"
 
+# The passes of the hybrid H.264 decoder.
+pass=0
+for name in residual intra output; do
+    echo "Compiling h264_hybrid.comp → h264_$name.spv"
+    glslc -x glsl --target-env=vulkan1.1 -O -DPASS=$pass \
+        "$PROJECT_ROOT/shader/h264_hybrid.comp" -o "$PROJECT_ROOT/shader/h264_$name.spv"
+    pass=$((pass + 1))
+done
+
 # The ProRes and DNx compute decoders, sampling example and plane-view test.
 for path in shader/prores shader/prores_idct shader/dnx shader/dnx_idct examples/shader/sample_frame tests/shader/sample_planes; do
     name="$(basename "$path")"

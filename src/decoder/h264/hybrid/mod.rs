@@ -1,7 +1,8 @@
 //! The CPU half of a hybrid H.264 decoder, for the profiles no Vulkan Video device takes:
 //! High 10, High 4:2:2 and High 4:4:4 Predictive. The CPU decodes the entropy (CABAC and
-//! CAVLC) and the GPU reconstructs the picture from the symbols this module writes. The
-//! GPU half is not here yet.
+//! CAVLC) and the GPU reconstructs the picture from the symbols it writes.
+//! [`HybridDecoder`] is the whole of it, for intra pictures so far and without the
+//! deblocking filter.
 //!
 //! [`EntropyDecoder`] reads parameter sets and slice headers on the caller's thread and
 //! parses slices on a pool of its own, one task a slice, so the slices of one picture and
@@ -14,11 +15,14 @@
 //! The module is public for this crate's own tests and tools. Its names and the layout of
 //! the symbols change with the decoder built on them.
 
+mod decoder;
+mod gpu;
 mod pool;
 mod slice;
 mod spec_tables;
 mod tables;
 
+pub use decoder::{HybridDecoder, HybridFrame};
 pub use slice::{LEVEL_SHIFT, Macroblock, MacroblockKind, SliceSymbols};
 
 use super::parser::{self, NalType, NalUnit, Pps, SliceType, Sps};
@@ -59,6 +63,21 @@ pub struct Picture {
     pub height: u32,
     /// In macroblock order. Between them they hold every macroblock once.
     pub slices: Vec<SliceSymbols>,
+    format: Format,
+}
+
+/// What the reconstruction needs beside the symbols, the same for every slice.
+#[derive(Debug, Clone, PartialEq)]
+struct Format {
+    /// ChromaArrayType.
+    chroma: u32,
+    bit_depth: [u32; 2],
+    /// The cropping rectangle in luma samples.
+    offset: (u32, u32),
+    visible: (u32, u32),
+    /// qpprime_y_zero_transform_bypass_flag.
+    bypass: bool,
+    scaling: tables::Scaling,
 }
 
 impl Picture {
@@ -104,7 +123,18 @@ impl EntropyDecoder {
     /// caller bounds how many are [`pending`](Self::pending). After an error the picture is
     /// not queued and the ones before it are unharmed.
     pub fn submit(&mut self, access_unit: &[u8]) -> Result<()> {
+        self.submit_if(access_unit, |_, _| Ok(()))
+    }
+
+    /// [`submit`](Self::submit), where `admit` can still refuse the picture by its format
+    /// and whether all its slices are I slices.
+    fn submit_if(
+        &mut self,
+        access_unit: &[u8],
+        admit: impl FnOnce(&Format, bool) -> Result<()>,
+    ) -> Result<()> {
         let mut slices: Vec<(SliceInfo, &[u8])> = Vec::new();
+        let mut format: Option<Format> = None;
         let mut key = false;
         for nal in parser::iter_nal_units(access_unit) {
             match nal.nal_type {
@@ -120,25 +150,19 @@ impl EntropyDecoder {
                 }
                 NalType::Slice | NalType::IdrSlice => {
                     key |= nal.nal_type == NalType::IdrSlice;
-                    let info = self.headers.slice(&nal)?;
+                    let (info, own) = self.headers.slice(&nal)?;
                     if let Some((first, _)) = slices.first()
-                        && (
-                            first.width,
-                            first.size,
-                            first.chroma,
-                            first.bit_depth,
-                            first.cabac,
-                        ) != (
-                            info.width,
-                            info.size,
-                            info.chroma,
-                            info.bit_depth,
-                            info.cabac,
-                        )
+                        && (first.width, first.size, first.cabac)
+                            != (info.width, info.size, info.cabac)
                     {
                         return Err(invalid(
-                            "H.264 picture: its slices disagree on size, format or entropy coder",
+                            "H.264 picture: its slices disagree on size or entropy coder",
                         ));
+                    }
+                    // Two picture parameter sets may give the slices of a picture different
+                    // scaling lists. No encoder is known to.
+                    if *format.get_or_insert_with(|| own.clone()) != own {
+                        return Err(unsupported("slices of different formats or scaling lists"));
                     }
                     slices.push((info, nal.payload()));
                 }
@@ -165,12 +189,15 @@ impl EntropyDecoder {
             return Err(invalid("H.264 picture: its first slice is missing"));
         }
         let (first, _) = &slices[0];
+        let format = format.expect("a slice sets it");
+        admit(&format, slices.iter().all(|(s, _)| s.kind == Kind::I))?;
         let picture = Picture {
             key,
             cabac: first.cabac,
             width: first.width as u32,
             height: (first.size / first.width) as u32,
             slices: Vec::new(),
+            format,
         };
         self.pending.push_back((picture, self.pool.submit(slices)));
         Ok(())
@@ -179,6 +206,12 @@ impl EntropyDecoder {
     /// Pictures queued and not received.
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Whether [`receive`](Self::receive) would return the oldest queued picture at once.
+    fn ready(&mut self) -> bool {
+        let oldest = self.pending.front_mut();
+        oldest.is_some_and(|(_, ticket)| ticket.ready())
     }
 
     /// Wait for the oldest queued picture. None when nothing is queued.
@@ -224,7 +257,7 @@ impl Headers {
         Ok((pps, sps))
     }
 
-    fn slice(&self, nal: &NalUnit) -> Result<SliceInfo> {
+    fn slice(&self, nal: &NalUnit) -> Result<(SliceInfo, Format)> {
         let (pps, sps) = self.parameters(nal.payload())?;
         if !sps.frame_mbs_only_flag {
             return Err(unsupported("field and macroblock adaptive frame coding"));
@@ -301,7 +334,15 @@ impl Headers {
                 "H.264 slice header: first_mb_in_slice is outside the picture",
             ));
         }
-        Ok(SliceInfo {
+        let format = Format {
+            chroma: sps.chroma_format_idc.into(),
+            bit_depth,
+            offset: sps.display_offset(),
+            visible: sps.display_dimensions(),
+            bypass: sps.qpprime_y_zero_transform_bypass_flag,
+            scaling: tables::scaling(sps, pps),
+        };
+        let info = SliceInfo {
             cabac,
             kind,
             transform_8x8: pps.transform_8x8_mode_flag,
@@ -319,6 +360,7 @@ impl Headers {
             chroma_qp_offset,
             context_variant,
             start_bit,
-        })
+        };
+        Ok((info, format))
     }
 }

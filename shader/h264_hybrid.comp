@@ -1,0 +1,466 @@
+// The GPU half of the hybrid H.264 decoder, from the symbols of
+// src/decoder/h264/hybrid. Clause numbers are those of Rec. ITU-T H.264 (08/2021).
+//
+// PASS 0 (h264_residual.spv) scales and transforms one macroblock's coefficients. Every
+// macroblock at once.
+// PASS 1 (h264_intra.spv) predicts one intra macroblock and adds the residual. One
+// wave of macroblocks (x, y) with x + 2 * y == pc.wave at a time.
+// PASS 2 (h264_output.spv) copies the visible rectangle to the frame's planes.
+//
+// Residuals and samples are two to a word, the even column in the low half. Blocks start
+// on even columns, so no two invocations write one word.
+#version 450
+#ifndef PASS
+#define PASS 0
+#endif
+#if PASS == 0
+layout(local_size_x = 64) in;
+#elif PASS == 1
+// 32 lanes for each component.
+layout(local_size_x = 96) in;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+#endif
+
+struct Macroblock {
+    uint kind;          // kind, Intra16x16PredMode, intra_chroma_pred_mode, 8x8 transform
+    uint quantizers;    // QP'Y, QP'Cb, QP'Cr, coded_block_pattern
+    uint modes[2];
+    uint first;
+    uint count;         // coefficients, then the coded mask of luma
+    uint coded;
+    uint slice;
+};
+layout(std430, binding = 0) readonly buffer Metadata {
+    // LevelScale4x4 and LevelScale8x8 (8.5.9) by qP % 6, scaling list and raster place.
+    uint levelScale[6 * 480];
+    Macroblock macroblocks[];
+};
+layout(std430, binding = 1) readonly buffer Coefficients { uint coefficients[]; };
+layout(std430, binding = 2) buffer Residuals { uint residuals[]; };
+layout(std430, binding = 3) buffer Samples { uint samples[]; };
+layout(binding = 4, r32ui) uniform writeonly uimage2D planes[3];
+layout(push_constant) uniform Constants {
+    uvec2 size;         // in macroblocks
+    uint chroma;        // ChromaArrayType, 1 to 3
+    uint depth[2];      // luma, chroma
+    uint wave;
+    uvec2 crop;         // the visible rectangle's first luma sample
+} pc;
+
+const uint INTER = 0, INTRA_4X4 = 1, INTRA_8X8 = 2, INTRA_16X16 = 3, PCM = 4;
+
+// MbWidthC and MbHeightC, or 16 and 16 for luma.
+uvec2 blockSize(uint c) {
+    return c == 0 ? uvec2(16) : uvec2(pc.chroma == 3 ? 16 : 8, pc.chroma == 1 ? 8 : 16);
+}
+// Whether component c is coded as luma is.
+bool likeLuma(uint c) { return c == 0 || pc.chroma == 3; }
+// The word of sample (x, y) of component c in the residuals and in the samples.
+uint wordOf(uint c, uvec2 at) {
+    uvec2 luma = pc.size * 16, plane = pc.size * blockSize(c);
+    uint start = c == 0 ? 0 : luma.x * luma.y + (c - 1) * plane.x * plane.y;
+    return (start + at.y * plane.x + at.x) / 2;
+}
+int depthOf(uint c) { return int(pc.depth[min(c, 1)]); }
+
+#if PASS == 0
+
+shared int block[768];
+
+int scaleAt(uint table, uint qp) { return int(levelScale[480 * (qp % 6) + table]); }
+
+// 8.5.12.1, 8.5.13.1: blocks of side 4 scale by 2^(qP / 6 - 4), blocks of 8 by 2^(qP / 6 - 6).
+int scaled(int level, int scale, int qp, int drop) {
+    int shift = qp / 6 - drop;
+    return shift >= 0 ? (level * scale) << shift : (level * scale + (1 << (-shift - 1))) >> -shift;
+}
+
+void transform4(uint at, uint step) {
+    int a = block[at], b = block[at + step], c = block[at + 2 * step], d = block[at + 3 * step];
+    int e0 = a + c, e1 = a - c, e2 = (b >> 1) - d, e3 = b + (d >> 1);
+    block[at] = e0 + e3;
+    block[at + step] = e1 + e2;
+    block[at + 2 * step] = e1 - e2;
+    block[at + 3 * step] = e0 - e3;
+}
+void transform8(uint at, uint step) {
+    int d[8];
+    for (uint i = 0; i < 8; ++i) d[i] = block[at + i * step];
+    int a0 = d[0] + d[4], a1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
+    int a2 = d[0] - d[4], a3 = d[1] + d[7] - d[3] - (d[3] >> 1);
+    int a4 = (d[2] >> 1) - d[6], a5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
+    int a6 = d[2] + (d[6] >> 1), a7 = d[3] + d[5] + d[1] + (d[1] >> 1);
+    int b0 = a0 + a6, b1 = a1 + (a7 >> 2), b2 = a2 + a4, b3 = a3 + (a5 >> 2);
+    int b4 = a2 - a4, b5 = (a3 >> 2) - a5, b6 = a0 - a6, b7 = a7 - (a1 >> 2);
+    block[at] = b0 + b7;
+    block[at + step] = b2 + b5;
+    block[at + 2 * step] = b4 + b3;
+    block[at + 3 * step] = b6 + b1;
+    block[at + 4 * step] = b6 - b1;
+    block[at + 5 * step] = b4 - b3;
+    block[at + 6 * step] = b2 - b5;
+    block[at + 7 * step] = b0 - b7;
+}
+void hadamard4(uint at, uint step) {
+    int a = block[at], b = block[at + step], c = block[at + 2 * step], d = block[at + 3 * step];
+    block[at] = a + b + c + d;
+    block[at + step] = a + b - c - d;
+    block[at + 2 * step] = a - b - c + d;
+    block[at + 3 * step] = a - b + c - d;
+}
+
+// The DC levels of component c, in the first samples of its 4x4 blocks: 8.5.10 for an
+// Intra_16x16 macroblock's, 8.5.11 for chroma.
+void transformDc(uint c, uint list, int qp) {
+    uint at = 256 * c;
+    if (likeLuma(c)) {
+        for (uint i = 0; i < 4; ++i) hadamard4(at + 64 * i, 4);
+        for (uint i = 0; i < 4; ++i) hadamard4(at + 4 * i, 64);
+        int scale = scaleAt(16 * list, uint(qp));
+        for (uint i = 0; i < 16; ++i) {
+            uint place = at + 4 * (i & 3) + 64 * (i >> 2);
+            block[place] = scaled(block[place], scale, qp, 6);
+        }
+        return;
+    }
+    uint rows = blockSize(c).y / 4;
+    for (uint i = 0; i < rows; ++i) {
+        int a = block[at + 64 * i], b = block[at + 64 * i + 4];
+        block[at + 64 * i] = a + b;
+        block[at + 64 * i + 4] = a - b;
+    }
+    // QP'c,dc of 4:2:2 (8-328).
+    if (rows == 4) qp += 3;
+    int scale = scaleAt(16 * list, uint(qp));
+    for (uint i = 0; i < 2; ++i) {
+        uint column = at + 4 * i;
+        if (rows == 4) {
+            hadamard4(column, 64);
+            for (uint j = 0; j < 4; ++j)
+                block[column + 64 * j] = scaled(block[column + 64 * j], scale, qp, 6);
+        } else {
+            int a = block[column], b = block[column + 64];
+            block[column] = (((a + b) * scale) << (qp / 6)) >> 5;
+            block[column + 64] = (((a - b) * scale) << (qp / 6)) >> 5;
+        }
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uvec2 at = gl_WorkGroupID.xy;
+    Macroblock mb = macroblocks[at.y * pc.size.x + at.x];
+    uint kind = mb.kind & 255;
+    uint i16Dc = kind == INTRA_16X16 ? 1 : 0;
+    bool wide = (mb.kind >> 24) != 0;
+    uint count = mb.count & 0xffff;
+    uint inter = kind == INTER ? 1 : 0;
+    for (uint i = lane; i < 768; i += 64) block[i] = 0;
+    barrier();
+    for (uint i = lane; i < count; i += 64) {
+        uint word = coefficients[mb.first + i];
+        uint place = min(word & 1023, 767u), c = place >> 8;
+        int level = int(word) >> 10;
+        if (kind == PCM) {
+            // A sample, which is what its prediction from nothing leaves.
+            block[place] = int(word >> 10);
+            continue;
+        }
+        bool like = likeLuma(c);
+        int qp = int((mb.quantizers >> (8 * c)) & 255);
+        bool dc = (place & 0x33) == 0 && (!like || i16Dc != 0);
+        if (dc) {
+            block[place] = level;
+        } else if (wide && like) {
+            uint raster = ((place >> 1) & 0x38) | (place & 7);
+            int scale = scaleAt(96 + 64 * (2 * c + inter) + raster, uint(qp));
+            block[place] = scaled(level, scale, qp, 6);
+        } else {
+            uint raster = ((place >> 2) & 12) | (place & 3);
+            int scale = scaleAt(16 * (c + 3 * inter) + raster, uint(qp));
+            block[place] = scaled(level, scale, qp, 4);
+        }
+    }
+    barrier();
+    if (kind != PCM && lane < 3 && (!likeLuma(lane) || i16Dc != 0))
+        transformDc(lane, lane + 3 * inter, int((mb.quantizers >> (8 * lane)) & 255));
+    barrier();
+    // Rows and then columns, 8.5.12.2 and 8.5.13.2. A line is four or eight samples of a row
+    // or a column of 16.
+    for (uint vertical = 0; vertical < 2; ++vertical) {
+        for (uint line = lane; line < 192 && kind != PCM; line += 64) {
+            uint c = line / 64, across = (line / 4) & 15, part = line & 3;
+            uint step = vertical != 0 ? 16 : 1, over = vertical != 0 ? 1 : 16;
+            uint start = 256 * c + across * over;
+            uvec2 extent = blockSize(c);
+            uint width = vertical != 0 ? extent.x : extent.y;
+            uint length = vertical != 0 ? extent.y : extent.x;
+            if (across >= width || 4 * part >= length) continue;
+            if (wide && likeLuma(c)) {
+                if (part < 2) transform8(start + 8 * part * step, step);
+            } else {
+                transform4(start + 4 * part * step, step);
+            }
+        }
+        barrier();
+    }
+    for (uint i = lane; i < 384; i += 64) {
+        uint c = i / 128;
+        uvec2 offset = uvec2((i & 7) * 2, (i >> 3) & 15), extent = blockSize(c);
+        if (offset.x >= extent.x || offset.y >= extent.y) continue;
+        uint first = 256 * c + 16 * offset.y + offset.x;
+        ivec2 value = ivec2(block[first], block[first + 1]);
+        // Past 16 bits the sample is at an end of its range whatever is predicted.
+        if (kind != PCM) value = clamp((value + 32) >> 6, -32768, 32767);
+        residuals[wordOf(c, at * extent + offset)] = uint(value.x & 0xffff) | uint(value.y) << 16;
+    }
+}
+
+#elif PASS == 1
+
+// A component's macroblock with one row above and one column left of it, and the eight
+// samples above and to the right.
+const int STRIDE = 25;
+shared int s[3 * 17 * STRIDE];
+
+uint component;
+int at(int x, int y) { return int(component) * 17 * STRIDE + (y + 1) * STRIDE + x + 1; }
+
+// The neighbours of the block being predicted, whose first sample is `origin`.
+ivec2 origin;
+int side;
+bool haveLeft, haveTop, haveCorner, haveRight;
+int left(int y) { return s[at(origin.x - 1, origin.y + y)]; }
+int top(int x) {
+    return s[at(origin.x + (haveRight ? x : min(x, side - 1)), origin.y - 1)];
+}
+int corner() { return s[at(origin.x - 1, origin.y - 1)]; }
+
+// Reference samples of an 8x8 block after the filter of 8.3.2.2.1, or of a 4x4 block as
+// they are.
+int topOf(int x) {
+    if (side == 4) return top(x);
+    if (x == 0)
+        return haveCorner ? (corner() + 2 * top(0) + top(1) + 2) >> 2 : (3 * top(0) + top(1) + 2) >> 2;
+    if (x == 15) return (top(14) + 3 * top(15) + 2) >> 2;
+    return (top(x - 1) + 2 * top(x) + top(x + 1) + 2) >> 2;
+}
+int leftOf(int y) {
+    if (side == 4) return left(y);
+    if (y == 0)
+        return haveCorner ? (corner() + 2 * left(0) + left(1) + 2) >> 2 : (3 * left(0) + left(1) + 2) >> 2;
+    if (y == 7) return (left(6) + 3 * left(7) + 2) >> 2;
+    return (left(y - 1) + 2 * left(y) + left(y + 1) + 2) >> 2;
+}
+int cornerOf() {
+    if (side == 4) return corner();
+    if (haveTop && haveLeft) return (top(0) + 2 * corner() + left(0) + 2) >> 2;
+    if (haveTop) return (3 * corner() + top(0) + 2) >> 2;
+    if (haveLeft) return (3 * corner() + left(0) + 2) >> 2;
+    return corner();
+}
+// Along the edge: 0 is the corner, 1 and up the samples above, -1 and down those left.
+int edge(int i) { return i == 0 ? cornerOf() : i > 0 ? topOf(i - 1) : leftOf(-i - 1); }
+int two(int a, int b) { return (a + b + 1) >> 1; }
+int three(int a, int b, int c) { return (a + 2 * b + c + 2) >> 2; }
+int edge3(int i) { return three(edge(i - 1), edge(i), edge(i + 1)); }
+
+// 8.3.1.2 for a side of 4 and 8.3.2.2 for one of 8.
+int predictSmall(uint mode, int x, int y) {
+    int last = side - 1;
+    switch (mode) {
+    case 0: return topOf(x);
+    case 1: return leftOf(y);
+    case 2: {
+        int sum = 0, log = side == 4 ? 2 : 3;
+        if (!haveLeft && !haveTop) return 1 << (depthOf(component) - 1);
+        for (int i = 0; i < side; ++i)
+            sum += (haveTop ? topOf(i) : 0) + (haveLeft ? leftOf(i) : 0);
+        if (haveTop && haveLeft) ++log;
+        return (sum + (1 << (log - 1))) >> log;
+    }
+    case 3: // Diagonal_Down_Left
+        if (x + y == 2 * last) return (topOf(2 * last) + 3 * topOf(2 * last + 1) + 2) >> 2;
+        return three(topOf(x + y), topOf(x + y + 1), topOf(x + y + 2));
+    case 4: // Diagonal_Down_Right
+        return edge3(x - y);
+    case 5: { // Vertical_Right
+        int z = 2 * x - y, k = x - (y >> 1);
+        if (z < -1) return edge3(2 * x - y + 1);
+        return (z & 1) == 0 ? two(edge(k), edge(k + 1)) : edge3(k);
+    }
+    case 6: { // Horizontal_Down
+        int z = 2 * y - x, k = y - (x >> 1);
+        if (z < -1) return edge3(x - 2 * y - 1);
+        return (z & 1) == 0 ? two(edge(-k), edge(-k - 1)) : edge3(-k);
+    }
+    case 7: { // Vertical_Left
+        int k = x + (y >> 1);
+        return (y & 1) == 0 ? two(topOf(k), topOf(k + 1)) : three(topOf(k), topOf(k + 1), topOf(k + 2));
+    }
+    default: { // Horizontal_Up
+        int z = x + 2 * y, k = y + (x >> 1);
+        if (z > 2 * last - 1) return leftOf(last);
+        if (z == 2 * last - 1) return (leftOf(last - 1) + 3 * leftOf(last) + 2) >> 2;
+        return (z & 1) == 0 ? two(leftOf(k), leftOf(k + 1)) : three(leftOf(k), leftOf(k + 1), leftOf(k + 2));
+    }
+    }
+}
+
+// The plane prediction of 8.3.3.4 and 8.3.4.4 over a macroblock of `extent` samples.
+int plane(ivec2 extent, int x, int y) {
+    ivec2 middle = extent / 2, sum = ivec2(0);
+    for (int i = 0; i < middle.x; ++i)
+        sum.x += (i + 1) * (s[at(middle.x + i, -1)] - s[at(middle.x - 2 - i, -1)]);
+    for (int i = 0; i < middle.y; ++i)
+        sum.y += (i + 1) * (s[at(-1, middle.y + i)] - s[at(-1, middle.y - 2 - i)]);
+    // 5 / 64 of the sum over 16 samples, and 34 / 64 over 8.
+    ivec2 weight = ivec2(extent.x == 16 ? 5 : 34, extent.y == 16 ? 5 : 34);
+    ivec2 slope = (weight * sum + 32) >> 6;
+    int a = 16 * (s[at(-1, extent.y - 1)] + s[at(extent.x - 1, -1)]);
+    return (a + slope.x * (x - middle.x + 1) + slope.y * (y - middle.y + 1) + 16) >> 5;
+}
+
+// The mean of `n` samples from (x, -1) on, of `n` from (-1, y) on, or of both.
+int mean(bool above, bool beside, int x, int y, int n) {
+    if (!above && !beside) return 1 << (depthOf(component) - 1);
+    int sum = 0, count = 0;
+    for (int i = 0; i < n; ++i) {
+        if (above) sum += s[at(x + i, -1)];
+        if (beside) sum += s[at(-1, y + i)];
+    }
+    count = above && beside ? 2 * n : n;
+    return (sum + count / 2) / count;
+}
+
+int sampleAt(uvec2 position) {
+    uint word = samples[wordOf(component, position)];
+    return int((position.x & 1) != 0 ? word >> 16 : word & 0xffff);
+}
+int residualAt(uvec2 position) {
+    uint word = residuals[wordOf(component, position)];
+    return (position.x & 1) != 0 ? int(word) >> 16 : int(word << 16) >> 16;
+}
+
+void main() {
+    // The macroblocks of the wave, from its lowest row.
+    uint firstRow = pc.wave < pc.size.x ? 0 : (pc.wave - pc.size.x) / 2 + 1;
+    uvec2 mbAt = uvec2(0, firstRow + gl_WorkGroupID.x);
+    mbAt.x = pc.wave - 2 * mbAt.y;
+    uint address = mbAt.y * pc.size.x + mbAt.x;
+    Macroblock mb = macroblocks[address];
+    uint kind = mb.kind & 255;
+    component = gl_LocalInvocationIndex / 32;
+    int lane = int(gl_LocalInvocationIndex % 32);
+    ivec2 extent = ivec2(blockSize(component));
+    uvec2 base = mbAt * uvec2(extent);
+
+    // 6.4.9: a neighbour is available in the same slice, and they all come earlier.
+    bool hasA = mbAt.x > 0 && macroblocks[address - 1].slice == mb.slice;
+    bool hasB = mbAt.y > 0 && macroblocks[address - pc.size.x].slice == mb.slice;
+    bool hasC = mbAt.y > 0 && mbAt.x + 1 < pc.size.x
+        && macroblocks[address - pc.size.x + 1].slice == mb.slice;
+    bool hasD = mbAt.y > 0 && mbAt.x > 0 && macroblocks[address - pc.size.x - 1].slice == mb.slice;
+    for (int i = lane; i < STRIDE + 16; i += 32) {
+        bool above = i < STRIDE;
+        ivec2 p = above ? ivec2(i - 1, -1) : ivec2(-1, i - STRIDE);
+        bool have = !above ? hasA && p.y < extent.y
+            : p.x < 0 ? hasD : p.x < extent.x ? hasB : hasC && p.x < extent.x + 8;
+        s[at(p.x, p.y)] = have ? sampleAt(uvec2(ivec2(base) + p)) : 0;
+    }
+    barrier();
+
+    // Blocks that wait for others of the macroblock go in steps: 4x4 blocks (x, y) with
+    // x + 2 * y equal, and 8x8 blocks one by one.
+    int steps = kind == INTRA_4X4 ? 10 : kind == INTRA_8X8 ? 4 : 1;
+    int most = (1 << depthOf(component)) - 1;
+    for (int step = 0; step < steps; ++step) {
+        if (likeLuma(component) && kind == INTRA_4X4) {
+            int row = step / 2 - (lane >> 4), column = step - 2 * row;
+            if (row >= 0 && row < 4 && column < 4) {
+                side = 4;
+                origin = 4 * ivec2(column, row);
+                haveLeft = column > 0 || hasA;
+                haveTop = row > 0 || hasB;
+                haveCorner = column > 0 ? haveTop : row > 0 ? hasA : hasD;
+                // Not above and to the right: blocks 3, 11, 5 below its row, 7, 13 and 15.
+                haveRight = row == 0 ? (column < 3 ? hasB : hasC)
+                    : column < 3 && ((row & 1) == 0 || (column & 1) == 0);
+                uint shift = 4 * uint(column + 4 * row);
+                uint mode = (mb.modes[shift >> 5] >> (shift & 31)) & 15;
+                int x = lane & 3, y = (lane >> 2) & 3;
+                uvec2 p = uvec2(origin) + uvec2(x, y);
+                s[at(int(p.x), int(p.y))] =
+                    clamp(predictSmall(mode, x, y) + residualAt(base + p), 0, most);
+            }
+        } else if (likeLuma(component) && kind == INTRA_8X8) {
+            side = 8;
+            int column = step & 1, row = step >> 1;
+            origin = 8 * ivec2(column, row);
+            haveLeft = column > 0 || hasA;
+            haveTop = row > 0 || hasB;
+            haveCorner = column > 0 ? haveTop : row > 0 ? hasA : hasD;
+            haveRight = row == 0 ? (column == 0 ? hasB : hasC) : column == 0;
+            uint shift = 4 * uint(2 * column + 8 * row);
+            uint mode = (mb.modes[shift >> 5] >> (shift & 31)) & 15;
+            for (int i = lane; i < 64; i += 32) {
+                int x = i & 7, y = i >> 3;
+                uvec2 p = uvec2(origin) + uvec2(x, y);
+                s[at(int(p.x), int(p.y))] =
+                    clamp(predictSmall(mode, x, y) + residualAt(base + p), 0, most);
+            }
+        } else if (step == 0 && kind != INTER) {
+            // Intra_16x16 numbers its modes vertical, horizontal, DC, plane, and chroma DC,
+            // horizontal, vertical, plane (Tables 8-4 and 8-5).
+            bool like = likeLuma(component);
+            uint mode = like ? (mb.kind >> 8) & 255 : (mb.kind >> 16) & 255;
+            if (!like) mode = mode == 0 ? 2 : mode == 2 ? 0 : mode;
+            for (int i = lane; i < extent.x * extent.y; i += 32) {
+                int x = i % extent.x, y = i / extent.x, value;
+                if (kind == PCM) {
+                    value = 0;
+                } else if (mode == 0) {
+                    value = s[at(x, -1)];
+                } else if (mode == 1) {
+                    value = s[at(-1, y)];
+                } else if (mode == 3) {
+                    value = clamp(plane(extent, x, y), 0, most);
+                } else if (like) {
+                    value = mean(hasB, hasA, 0, 0, 16);
+                } else {
+                    // 8.3.4.1 to 8.3.4.3: each 4x4 block has its own mean. Off the diagonal
+                    // an edge block uses the edge it lies on, if it can.
+                    ivec2 o = ivec2(x, y) & ~3;
+                    bool above = hasB && !(o.x == 0 && o.y > 0 && hasA);
+                    bool beside = hasA && !(o.x > 0 && o.y == 0 && hasB);
+                    value = mean(above, beside, o.x, o.y, 4);
+                }
+                s[at(x, y)] = clamp(value + residualAt(base + uvec2(x, y)), 0, most);
+            }
+        }
+        barrier();
+    }
+    if (kind == INTER) return;
+    for (int i = lane; i < extent.x * extent.y / 2; i += 32) {
+        int x = 2 * (i % (extent.x / 2)), y = i / (extent.x / 2);
+        samples[wordOf(component, base + uvec2(x, y))] =
+            uint(s[at(x, y)]) | uint(s[at(x + 1, y)]) << 16;
+    }
+}
+
+#else
+
+void main() {
+    uvec2 to = gl_GlobalInvocationID.xy;
+    for (uint c = 0; c < 3; ++c) {
+        uvec2 extent = uvec2(imageSize(planes[c]));
+        if (to.x >= extent.x || to.y >= extent.y) continue;
+        uvec2 from = to + pc.crop * blockSize(c) / 16;
+        uint word = samples[wordOf(c, from)];
+        uint value = (from.x & 1) != 0 ? word >> 16 : word & 0xffff;
+        imageStore(planes[c], ivec2(to), uvec4(value));
+    }
+}
+
+#endif

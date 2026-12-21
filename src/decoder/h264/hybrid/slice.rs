@@ -52,7 +52,8 @@ pub struct Macroblock {
     /// Per component, bit x + 4 * y: the 4x4 block at (x, y) has a coefficient of its own
     /// list that is not zero. DC lists do not count, and an 8x8 block sets all four bits.
     pub coded: [u16; 3],
-    pub reserved: [u16; 2],
+    /// Which slice of its picture it is in, written when the picture goes to the GPU.
+    pub slice: u32,
 }
 
 /// A coefficient or an I_PCM sample: its place in the low ten bits, as component * 256 +
