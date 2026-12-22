@@ -70,6 +70,8 @@ pub(crate) mod frames;
 pub(crate) mod h264;
 /// H.265 decoding.
 pub(crate) mod h265;
+/// The threads on which the hybrid decoders parse.
+pub(crate) mod parse_pool;
 pub(crate) mod pipeline;
 /// Turning what a stream needs into a session plan.
 pub(crate) mod plan;
@@ -787,4 +789,6 @@ pub mod prores;
 pub use describe::{StreamDescription, describe_stream};
 #[doc(hidden)]
 pub use h264::hybrid as h264_hybrid;
+#[doc(hidden)]
+pub use h265::hybrid as h265_hybrid;
 pub use vp9::{Vp9ChunkInfo, Vp9Color, vp9_chunk_info};

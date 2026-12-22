@@ -30,9 +30,9 @@ pub use slice::{LEVEL_SHIFT, Macroblock, MacroblockKind, SliceSymbols};
 
 use super::dpb::{DecodeDpb, MAX_DPB_SLOTS, PictureState};
 use super::parser::{self, InterHeader, Mmco, NalType, NalUnit, Pps, SliceHeader, SliceType, Sps};
+use crate::decoder::parse_pool::{Pool, Ticket};
 use crate::error::{PixelForgeError, Result};
-use motion::{Field, Reference, SliceInter, Weighting};
-use pool::Pool;
+use motion::{Field, Publish, Reference, SliceInter, Weighting};
 use slice::{Kind, SliceInfo};
 use std::{
     collections::{HashMap, VecDeque},
@@ -132,8 +132,9 @@ struct Headers {
 pub struct EntropyDecoder {
     headers: Headers,
     dpb: Dpb,
-    pool: Pool,
-    pending: VecDeque<(Picture, pool::Ticket)>,
+    pool: Pool<pool::Slice>,
+    checked: bool,
+    pending: VecDeque<(Picture, Ticket<SliceSymbols>)>,
 }
 
 impl EntropyDecoder {
@@ -143,7 +144,8 @@ impl EntropyDecoder {
         Ok(Self {
             headers: Headers::default(),
             dpb: Dpb::default(),
-            pool: Pool::new(threads, checked)?,
+            pool: Pool::new(threads, "h264-entropy")?,
+            checked,
             pending: VecDeque::new(),
         })
     }
@@ -270,8 +272,22 @@ impl EntropyDecoder {
         };
         let order = self.dpb.end(place, sps, field.clone());
         let picture = Picture { order, ..picture };
+        let jobs = slices
+            .into_iter()
+            .enumerate()
+            .map(|(slice, (info, payload))| {
+                let job = pool::Slice {
+                    info,
+                    checked: self.checked,
+                    publish: Some(Publish {
+                        field: field.clone(),
+                        slice,
+                    }),
+                };
+                (job, [payload])
+            });
         self.pending
-            .push_back((picture, self.pool.submit(slices, field)));
+            .push_back((picture, self.pool.submit(jobs.collect())));
         Ok(())
     }
 

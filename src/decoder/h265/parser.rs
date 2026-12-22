@@ -291,6 +291,11 @@ impl<'a> Reader<'a> {
         self.position
     }
 
+    /// The byte of the payload the next bit is in, if it is its first bit.
+    pub fn aligned_byte(&self) -> Option<usize> {
+        self.inner.aligned_byte()
+    }
+
     pub fn bit(&mut self) -> Result<u32> {
         let bit = self.inner.bit()?;
         self.position += 1;

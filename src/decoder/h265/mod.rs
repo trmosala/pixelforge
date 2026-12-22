@@ -12,6 +12,7 @@
 //! structures from these types, whose field names follow the standard.
 
 pub(crate) mod dpb;
+pub mod hybrid;
 pub(crate) mod parser;
 pub(crate) mod pps;
 pub(crate) mod rps;

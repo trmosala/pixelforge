@@ -114,6 +114,16 @@ pub(crate) fn slice_pps_id(nal: &NalUnit) -> Result<u8> {
 /// Parse the leading part of a slice segment header; see the module
 /// documentation for where it stops.
 pub(crate) fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHeader> {
+    Ok(parse_slice_header_reader(nal, sps, pps)?.0)
+}
+
+/// [`parse_slice_header`], with the reader left where it stops, for a caller that reads the
+/// rest of the header.
+pub(crate) fn parse_slice_header_reader<'a>(
+    nal: &NalUnit<'a>,
+    sps: &Sps,
+    pps: &Pps,
+) -> Result<(SliceHeader, Reader<'a>)> {
     let nal_type = nal.nal_type();
     if !nal_type.is_vcl() {
         return Err(invalid("slice header parse of a non-VCL NAL unit"));
@@ -145,7 +155,7 @@ pub(crate) fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<
         }
     }
     if h.dependent_slice_segment_flag {
-        return Ok(h);
+        return Ok((h, r));
     }
 
     // slice_reserved_flag[i].
@@ -163,7 +173,7 @@ pub(crate) fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<
         h.colour_plane_id = r.bits(2)? as u8;
     }
     if nal_type.is_idr() {
-        return Ok(h);
+        return Ok((h, r));
     }
 
     let lsb_bits = sps.log2_max_pic_order_cnt_lsb_minus4 as u32 + 4;
@@ -201,7 +211,7 @@ pub(crate) fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<
     if sps.sps_temporal_mvp_enabled_flag {
         h.slice_temporal_mvp_enabled_flag = r.flag()?;
     }
-    Ok(h)
+    Ok((h, r))
 }
 
 /// The long-term part of the slice header, from `num_long_term_sps` to the

@@ -36,6 +36,11 @@ impl<'a> BitReader<'a> {
         8 * (self.byte_pos - self.removed) + self.bit_pos as usize
     }
 
+    /// The byte of the payload the next bit is in, if it is its first bit.
+    pub fn aligned_byte(&self) -> Option<usize> {
+        (self.bit_pos == 0).then_some(self.byte_pos)
+    }
+
     /// Read a single bit.
     pub fn bit(&mut self) -> Result<u32> {
         if self.bit_pos == 0 {
