@@ -18,7 +18,9 @@ pub type HybridFrame = ProResFrame;
 ///
 /// Frame pictures of I, P and B slices. Pictures come out in output order: by picture order
 /// count, with at most the stream's reorder depth held back, and every picture before an
-/// IDR picture or memory_management_control_operation 5 first.
+/// IDR picture or memory_management_control_operation 5 first. Every decoded picture comes
+/// out, those an IDR picture's no_output_of_prior_pics_flag would drop included, so that
+/// each [`decode`](Self::decode) has its frame.
 pub struct HybridDecoder {
     entropy: EntropyDecoder,
     gpu: Gpu,
