@@ -70,6 +70,8 @@ pub(crate) mod frames;
 pub(crate) mod h264;
 /// H.265 decoding.
 pub(crate) mod h265;
+/// What the hybrid decoders for H.264 and H.265 share.
+mod hybrid;
 /// The threads on which the hybrid decoders parse.
 pub(crate) mod parse_pool;
 pub(crate) mod pipeline;

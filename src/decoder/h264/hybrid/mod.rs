@@ -17,7 +17,6 @@
 //! The module is public for this crate's own tests and tools. Its names and the layout of
 //! the symbols change with the decoder built on them.
 
-mod decoder;
 mod gpu;
 mod motion;
 mod pool;
@@ -25,7 +24,8 @@ mod slice;
 mod spec_tables;
 mod tables;
 
-pub use decoder::{HybridDecoder, HybridFrame};
+pub use crate::decoder::hybrid::HybridFrame;
+pub use gpu::HybridDecoder;
 pub use slice::{LEVEL_SHIFT, Macroblock, MacroblockKind, SliceSymbols};
 
 use super::dpb::{DecodeDpb, MAX_DPB_SLOTS, PictureState};
