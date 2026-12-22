@@ -107,13 +107,18 @@ impl Codec for EntropyDecoder {
     }
 
     fn independent(picture: &Picture, before: &Picture) -> bool {
-        let writes = |p: &Picture| p.place.region.map_or(0, |region| 1u32 << region);
-        let (own, other) = (writes(picture), writes(before));
-        (own | picture.place.references) & other == 0 && own & before.place.references == 0
+        picture.place.independent(&before.place)
     }
 
-    fn reconstruct(slot: &mut Slot, targets: Vec<Target<Picture>>) -> Result<()> {
+    fn reconstruct(slot: &mut Slot, mut targets: Vec<Target<Picture>>) -> Result<()> {
         slot.begin()?;
+        // Only the last picture of a region is stored there.
+        let regions: Vec<_> = targets.iter().map(|t| t.picture.place.region).collect();
+        for (index, target) in targets.iter_mut().enumerate() {
+            if regions[index + 1..].contains(&regions[index]) {
+                target.picture.place.region = None;
+            }
+        }
         let mut jobs = Vec::new();
         for (index, target) in targets.into_iter().enumerate() {
             jobs.push(upload(slot, index, target)?);

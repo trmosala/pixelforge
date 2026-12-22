@@ -391,3 +391,22 @@ fn nobody_waits_for_a_refused_picture() {
     }
     assert!(refused > 0 && whole > 0, "{refused} refused, {whole} whole");
 }
+
+#[test]
+fn pictures_that_do_not_refer_to_each_other_are_independent() {
+    let place = |region, references| Place {
+        region,
+        references,
+        ..Place::default()
+    };
+    let intra = place(Some(0), 0);
+    // One after another in one region, as those of an all-intra stream are.
+    assert!(intra.independent(&intra));
+    // A picture that refers to one of them, and one that takes the region of a picture that the
+    // one before it still reads.
+    assert!(!place(Some(1), 0b01).independent(&intra));
+    assert!(!place(Some(1), 0b01).independent(&place(Some(0), 0b10)));
+    assert!(!intra.independent(&place(Some(1), 0b01)));
+    // Two that refer to the same pictures and are not kept.
+    assert!(place(None, 0b11).independent(&place(None, 0b11)));
+}

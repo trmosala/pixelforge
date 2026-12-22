@@ -425,7 +425,9 @@ fn long_gop_matches_ffmpeg() -> TestResult {
     decoder.decode(edge[0], 0)?;
     decoder.flush()?;
     let (codes, _) = drain(&mut decoder)?;
-    let row = [96, 96, 96, 96, 96, 96, 96, 109, 147, 160, 160, 160, 160, 160, 160, 160];
+    let row = [
+        96, 96, 96, 96, 96, 96, 96, 109, 147, 160, 160, 160, 160, 160, 160, 160,
+    ];
     assert_eq!(codes[32 * 16..][..16], row);
     Ok(())
 }

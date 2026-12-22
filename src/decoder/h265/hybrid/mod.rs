@@ -110,6 +110,16 @@ struct Place {
     shown: bool,
 }
 
+impl Place {
+    /// Whether the picture can be reconstructed side by side with `before`, one of those before
+    /// it. Both may be of one region: by the time the later one takes it nobody refers to the
+    /// earlier one, whose samples then need not be stored.
+    fn independent(&self, before: &Self) -> bool {
+        let refers = |to: Option<u8>, references: u32| to.is_some_and(|r| references >> r & 1 != 0);
+        !refers(before.region, self.references) && !refers(self.region, before.references)
+    }
+}
+
 impl Picture {
     /// Of a checked decoder: the hash over every substream's, the bins of all of them and the
     /// sum over their coefficients.
