@@ -252,7 +252,16 @@ impl<C: Codec> HybridDecoder<C> {
             });
         }
         C::reconstruct(slot, targets)?;
-        let ready = slot.finish()?;
+        let ready = match slot.finish() {
+            Ok(ready) => ready,
+            Err(error) => {
+                // The slot is kept, and with it the planes that it writes.
+                if slot.stuck {
+                    std::mem::forget(decoded);
+                }
+                return Err(error);
+            }
+        };
         let decoded = decoded.into_iter();
         Ok(decoded
             .map(|(planes, token, layout)| Decoded {
