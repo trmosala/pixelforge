@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Weight DNxHR HQX (compression ID 1271) with the 1235 tables, as FFmpeg's decoder does since 8.1.4 and 9.0.3 (FFmpeg a598cc9). It used the 1241 tables, as FFmpeg did before.
 - A device pixelforge creates enables the decode extension of every codec it decodes. Only `VK_KHR_video_decode_h264` was enabled.
 - Reject H.265 streams with multi-layer, 3D or screen content PPS extensions. They decoded to the wrong pictures.
 - An H.264 cropping rectangle with a left or top offset is reported through `DecodedFrame::offset_x` and `offset_y`. The frame gave the cropped size and no offset, so reading it from the image's origin showed the wrong rectangle.
