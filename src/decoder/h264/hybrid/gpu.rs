@@ -39,8 +39,8 @@ impl Codec for EntropyDecoder {
     fn new(threads: NonZeroUsize) -> Result<Self> {
         Self::new(threads, false)
     }
-    fn submit(&mut self, access_unit: &[u8]) -> Result<()> {
-        self.submit_if(access_unit, admit)
+    fn submit(&mut self, access_unit: &[u8]) -> Result<bool> {
+        self.submit_if(access_unit, admit).map(|()| true)
     }
     fn ready(&mut self) -> bool {
         self.ready()
@@ -73,7 +73,11 @@ impl Codec for EntropyDecoder {
             regions: picture.regions,
             order: picture.order,
             reorder: picture.reorder,
+            shown: true,
         }
+    }
+    fn independent(_: &Picture, _: &Picture) -> bool {
+        false
     }
 
     fn reconstruct(slot: &mut Slot, targets: Vec<Target<Picture>>) -> Result<()> {

@@ -5,7 +5,7 @@
 //! levels: each is one level after the last of the blocks that it reads. The tree blocks
 //! themselves go in waves, and what a block reads outside its own is finished before.
 
-use super::slice::{BYPASS, INTRA, PCM, Transform};
+use super::slice::{BYPASS, INTRA, PCM, Prediction, Transform};
 
 /// The passes' input from one substream. Places have twelve bits, for the 16,384 samples on a
 /// side that [`HybridDecoder`](super::HybridDecoder) takes at most.
@@ -20,11 +20,13 @@ pub struct Plan {
     /// Of every tree block: where that starts, and the number of levels with that of all its
     /// words from bit 16 on.
     pub tree_blocks: Vec<[u32; 2]>,
-    /// Of every tree block, [`filter_words`]: a byte for each 8x8 luma samples in raster
-    /// order, Qp'Y and 128 if the filters leave them alone; then a word for each 8 columns and
-    /// 8 rows, whose lower bits are the parts of 4 samples of the edge at the left of the
-    /// columns that a transform block starts at, and the upper bits those above the rows.
-    pub filters: Vec<u32>,
+    /// Of every tree block, [`cell_words`]: a word for each 8x8 luma samples in raster order,
+    /// [`cells`]; then a word for each 8 columns and 8 rows, whose lower bits are the parts of
+    /// 4 samples of the edge at the left of the columns that a transform block starts at, and
+    /// the upper bits those above the rows; then the same for prediction blocks.
+    pub cells: Vec<u32>,
+    /// Of the inter prediction units, [`motion::WORDS`](super::motion::WORDS) each.
+    pub motion: Vec<u32>,
 }
 
 impl Plan {
@@ -32,7 +34,8 @@ impl Plan {
         self.residuals.iter_mut().for_each(Vec::clear);
         self.blocks.clear();
         self.tree_blocks.clear();
-        self.filters.clear();
+        self.cells.clear();
+        self.motion.clear();
     }
 }
 
@@ -40,10 +43,10 @@ impl Plan {
 /// quantizer.
 pub const RESIDUAL: usize = 3;
 
-/// Words of [`Plan::filters`] for a tree block.
-pub(super) fn filter_words(ctb_log2: u32) -> usize {
-    let cells = 1 << (ctb_log2 - 3);
-    cells * cells / 4 + cells
+/// Words of [`Plan::cells`] for a tree block.
+pub(super) fn cell_words(ctb_log2: u32) -> usize {
+    let across = 1 << (ctb_log2 - 3);
+    across * across + 2 * across
 }
 
 /// Reference samples, four times its side for a block, that the shader holds for a level.
@@ -76,6 +79,8 @@ pub(super) struct Shape {
     pub pcm_shift: [u32; 2],
     /// pcm_loop_filter_disabled_flag.
     pub pcm_unfiltered: bool,
+    /// constrained_intra_pred_flag.
+    pub constrained: bool,
 }
 
 /// Levels of the 4x4 blocks of luma or chroma samples, with a row above and a column to the
@@ -97,6 +102,7 @@ impl Planner {
     pub fn tree_block(
         &mut self,
         units: &[Transform],
+        predictions: &[Prediction],
         around: Around,
         shape: Shape,
         out: &mut Plan,
@@ -104,7 +110,7 @@ impl Planner {
         self.levels = [[[0; 17]; 17]; 2];
         self.found.clear();
         self.counts.clear();
-        filters(units, shape, out);
+        cells(units, predictions, shape, out);
         let mask = (1 << (shape.ctb_log2 - 2)) - 1;
         for unit in units {
             residuals(unit, shape, out);
@@ -117,7 +123,7 @@ impl Planner {
             let size = 1 << (unit.log2_size - 2);
             let available = available(x, y, size, mask + 1, around);
             let mode = u32::from(unit.luma_mode);
-            let level = self.level(0, [x, y, size], mode, available, pcm);
+            let level = self.level(0, [x, y, size], mode, available, pcm, shape.constrained);
             let coded = u32::from(unit.coded);
             self.push(level, [x, y, size], 0, mode, available, coded & 1, pcm);
             let (x, y, size, available) = match size {
@@ -134,7 +140,7 @@ impl Planner {
             let half = size / 2;
             let mut block = |y: u32, available: u32, second: u32| {
                 let at = [x / 2, y, half];
-                let level = self.level(1, at, mode, available, pcm);
+                let level = self.level(1, at, mode, available, pcm, shape.constrained);
                 for c in 0..2 {
                     let coded = coded >> (1 + 2 * c + second) & 1;
                     self.push(level, at, 1 + c, mode, available, coded, pcm);
@@ -156,6 +162,7 @@ impl Planner {
     }
 
     /// The level of a block of `size` at (x, y), all in 4x4 blocks of its component.
+    #[allow(clippy::too_many_arguments)]
     fn level(
         &mut self,
         chroma: usize,
@@ -163,6 +170,7 @@ impl Planner {
         mode: u32,
         available: u32,
         pcm: bool,
+        constrained: bool,
     ) -> u32 {
         let levels = &mut self.levels[chroma];
         let (x, y, n) = (x as usize, y as usize, size as usize);
@@ -171,6 +179,8 @@ impl Planner {
             // How far the mode reads down and to the right. Smoothing, which chroma and 4x4
             // blocks do not have, and planar prediction read one sample more.
             let (mut down, mut right) = match mode {
+                // The nearest intra predicted sample stands in for others, however far.
+                _ if constrained => (2 * n, 2 * n),
                 1 | 10 | 26 => (n, n),
                 // It may be the strong smoothing.
                 _ if n == 8 => (2 * n, 2 * n),
@@ -267,39 +277,76 @@ impl Planner {
     }
 }
 
-/// What the filters need of a tree block.
+/// What inter prediction and the filters need of a tree block. The word of 8x8 luma samples has
+/// Qp'Y; at bit 7 whether the filters leave them alone; at bit 8 their prediction unit, counted
+/// in the tree block, and at bit 15 a 1 if the next unit has the lower half, or a 2 for the
+/// right half; at bit 17 whether they are intra predicted; and from bit 18 on whether there is a
+/// residual for each 4x4 luma samples, and for the upper and the lower 4 rows of Cb and of Cr.
 ///
 /// The edges within a PCM block larger than the largest transform are left out. By 7.4.9.8 its
 /// split_transform_flag is inferred to be 1, which makes them transform edges to filter (8.7.2.2),
 /// but neither FFmpeg, whose samples these have to be, nor NVIDIA's decoder filters them.
-fn filters(units: &[Transform], shape: Shape, out: &mut Plan) {
-    let start = out.filters.len();
-    out.filters.resize(start + filter_words(shape.ctb_log2), 0);
+fn cells(units: &[Transform], predictions: &[Prediction], shape: Shape, out: &mut Plan) {
+    let start = out.cells.len();
+    out.cells.resize(start + cell_words(shape.ctb_log2), 0);
     let across = 1 << (shape.ctb_log2 - 3);
-    let (cells, edges) = out.filters[start..].split_at_mut(across * across / 4);
+    let (cells, edges) = out.cells[start..].split_at_mut(across * across);
+    let (transforms, others) = edges.split_at_mut(across);
     let mask = (1 << (shape.ctb_log2 - 2)) - 1;
-    for unit in units {
-        // In 4x4 blocks.
-        let (x, y) = (
-            usize::from(unit.x) >> 2 & mask,
-            usize::from(unit.y) >> 2 & mask,
-        );
-        let size = 1 << (unit.log2_size - 2);
-        let parts = (1u32 << size) - 1;
+    // Places and sizes in 4x4 blocks.
+    let place = |x: u16, y: u16| (usize::from(x) >> 2 & mask, usize::from(y) >> 2 & mask);
+    let edge = |edges: &mut [u32], (x, y): (usize, usize), (w, h): (usize, usize)| {
         if x % 2 == 0 {
-            edges[x / 2] |= parts << y;
+            edges[x / 2] |= ((1 << h) - 1) << y;
         }
         if y % 2 == 0 {
-            edges[y / 2] |= parts << (16 + x);
+            edges[y / 2] |= ((1 << w) - 1) << (16 + x);
         }
-        if (x | y) % 2 == 0 {
-            let exempt = unit.flags & BYPASS != 0 || shape.pcm_unfiltered && unit.flags & PCM != 0;
-            let cell = u32::from(unit.qp[0]) | u32::from(exempt) << 7;
-            let size = usize::max(size / 2, 1);
-            for y in y / 2..y / 2 + size {
-                for at in y * across + x / 2..y * across + x / 2 + size {
-                    cells[at / 4] |= cell << (8 * (at % 4));
-                }
+    };
+    for unit in units {
+        let (x, y) = place(unit.x, unit.y);
+        let size = 1 << (unit.log2_size - 2);
+        edge(transforms, (x, y), (size, size));
+        let coded = u32::from(unit.coded);
+        if size == 1 {
+            // The last of four units has the chroma of all of them.
+            let cell = &mut cells[y / 2 * across + x / 2];
+            *cell |= (coded & 1) << (18 + x % 2 + 2 * (y % 2)) | (coded >> 1) << 22;
+            if (x | y) % 2 != 0 {
+                continue;
+            }
+        }
+        let exempt = unit.flags & BYPASS != 0 || shape.pcm_unfiltered && unit.flags & PCM != 0;
+        let word = u32::from(unit.qp[0])
+            | u32::from(exempt) << 7
+            | u32::from(unit.flags & INTRA != 0) << 17;
+        if size == 1 {
+            cells[y / 2 * across + x / 2] |= word;
+            continue;
+        }
+        let word = word | ((coded & 1) * 15) << 18;
+        for row in 0..size / 2 {
+            // Of a larger block each 8 rows are in the upper or in the lower chroma block.
+            let chroma = match coded >> 1 {
+                chroma if size == 2 => chroma,
+                chroma if shape.chroma == 2 && row >= size / 4 => (chroma >> 1 & 5) * 3,
+                chroma => (chroma & 5) * 3,
+            };
+            let first = (y / 2 + row) * across + x / 2;
+            for cell in &mut cells[first..first + size / 2] {
+                *cell |= word | chroma << 22;
+            }
+        }
+    }
+    for (index, unit) in predictions.iter().enumerate() {
+        let (x, y) = place(unit.x, unit.y);
+        let (w, h) = (usize::from(unit.width) / 4, usize::from(unit.height) / 4);
+        edge(others, (x, y), (w, h));
+        // Two units that share 8x8 samples come one after the other.
+        for row in y.div_ceil(2)..(y + h).div_ceil(2) {
+            for column in x.div_ceil(2)..(x + w).div_ceil(2) {
+                let split = u32::from(2 * row + 2 > y + h) | u32::from(2 * column + 2 > x + w) << 1;
+                cells[row * across + column] |= (index as u32) << 8 | split << 15;
             }
         }
     }
@@ -426,9 +473,10 @@ mod tests {
             ctb_log2: 6,
             pcm_shift: [0; 2],
             pcm_unfiltered: false,
+            constrained: false,
         };
         let mut plan = Plan::default();
-        Planner::default().tree_block(&units, Around::default(), shape, &mut plan);
+        Planner::default().tree_block(&units, &[], Around::default(), shape, &mut plan);
         assert_eq!(plan.tree_blocks, [[0, 2 | (2 + 256) << 16]]);
         assert_eq!(plan.blocks[..2], [128, 128]);
         assert_eq!(plan.blocks.len(), 2 + 256);
@@ -454,9 +502,10 @@ mod tests {
             ctb_log2: 4,
             pcm_shift: [0; 2],
             pcm_unfiltered: false,
+            constrained: false,
         };
         let mut plan = Plan::default();
-        Planner::default().tree_block(&units, Around::default(), shape, &mut plan);
+        Planner::default().tree_block(&units, &[], Around::default(), shape, &mut plan);
         // Nothing is around the first one, so each side stands in for the other. The third
         // reads the second, and the fourth nothing of the third. Two chroma blocks of each
         // component, one below the other.

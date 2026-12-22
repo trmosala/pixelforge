@@ -22,12 +22,13 @@ pub trait Codec: Sized {
     const PASSES: &'static [(&'static [u8], Option<u32>)];
     /// Bytes of shared memory that the largest pass uses.
     const SHARED_MEMORY: u32;
-    /// The most pictures to reconstruct side by side. They must not depend on each other.
+    /// The most pictures to reconstruct side by side.
     const TOGETHER: usize;
 
     fn new(threads: NonZeroUsize) -> Result<Self>;
-    /// Queue one access unit, or refuse it if the passes cannot take its picture.
-    fn submit(&mut self, access_unit: &[u8]) -> Result<()>;
+    /// Queue one access unit, or refuse it if the passes cannot take its picture. False says
+    /// that the picture is to be left out.
+    fn submit(&mut self, access_unit: &[u8]) -> Result<bool>;
     /// Whether [`receive`](Self::receive) would return at once.
     fn ready(&mut self) -> bool;
     /// Wait for the oldest queued picture.
@@ -37,6 +38,9 @@ pub trait Codec: Sized {
     fn reset(&mut self);
 
     fn layout(picture: &Self::Picture) -> Layout;
+    /// Whether `picture` can be reconstructed side by side with `before`, which is one of those
+    /// before it.
+    fn independent(picture: &Self::Picture, before: &Self::Picture) -> bool;
     /// Record the reconstruction of one to [`TOGETHER`](Self::TOGETHER) pictures, each into
     /// its region of the picture buffer and into its planes. The slot is idle.
     fn reconstruct(slot: &mut Slot, pictures: Vec<Target<Self::Picture>>) -> Result<()>;
@@ -54,6 +58,7 @@ pub struct Target<'a, P> {
 const SUBMISSIONS: usize = 2;
 
 /// The memory of a picture, and its place in the output.
+#[derive(Clone)]
 pub struct Layout {
     /// The visible size of Y, Cb and Cr.
     pub planes: [(u32, u32); 3],
@@ -66,12 +71,15 @@ pub struct Layout {
     /// Pictures go out by it, at most `reorder` of them held back.
     pub order: (u64, i32),
     pub reorder: usize,
+    /// Whether it goes out at all.
+    pub shown: bool,
 }
 
 /// A hybrid decoder: entropy on the CPU and reconstruction with Vulkan compute.
 ///
 /// Pictures come out in output order, with at most the stream's reorder depth held back.
-/// Every decoded picture comes out, so that each [`decode`](Self::decode) has its frame.
+/// Each [`decode`](Self::decode) has its frame, but for the pictures of H.265 that the stream
+/// says not to output, and those that refer to ones before the point where decoding started.
 pub struct HybridDecoder<C: Codec> {
     entropy: C,
     gpu: Gpu,
@@ -86,12 +94,14 @@ pub struct HybridDecoder<C: Codec> {
     in_flight: usize,
 }
 
-/// A picture with its token, its output order and the reorder depth of its stream.
+/// A picture with its token, its output order, the reorder depth of its stream and whether it
+/// goes out.
 struct Decoded {
     frame: HybridFrame,
     token: u64,
     order: (u64, i32),
     reorder: usize,
+    shown: bool,
 }
 
 impl<C: Codec> HybridDecoder<C> {
@@ -122,8 +132,9 @@ impl<C: Codec> HybridDecoder<C> {
         while self.outstanding() >= self.in_flight {
             self.finish_oldest()?;
         }
-        self.entropy.submit(access_unit)?;
-        self.parsing.push_back(token);
+        if self.entropy.submit(access_unit)? {
+            self.parsing.push_back(token);
+        }
         Ok(())
     }
 
@@ -139,7 +150,7 @@ impl<C: Codec> HybridDecoder<C> {
         while self.outstanding() > 0 {
             self.finish_oldest()?;
         }
-        self.bump(0);
+        self.bump(0, 0);
         Ok(())
     }
 
@@ -198,7 +209,10 @@ impl<C: Codec> HybridDecoder<C> {
 
     /// Submit the GPU work of the oldest parsed pictures.
     fn submit(&mut self) -> Result<()> {
-        let count = self.parsed.len().min(C::TOGETHER);
+        let most = self.parsed.len().min(C::TOGETHER);
+        let picture = |i: usize| &self.parsed[i].0;
+        let joins = |&i: &usize| (0..i).all(|before| C::independent(picture(i), picture(before)));
+        let count = (0..most).take_while(joins).count();
         let mut batch: Vec<_> = self.parsed.drain(..count).collect();
         let mut slot = self.gpu.slot()?;
         let submitted = Self::submit_to(&mut self.gpu, &mut slot, &mut batch);
@@ -227,7 +241,7 @@ impl<C: Codec> HybridDecoder<C> {
         for (picture, token) in batch {
             let layout = C::layout(picture);
             let planes = gpu.planes(&layout)?;
-            decoded.push((planes.clone(), *token, layout.order, layout.reorder));
+            decoded.push((planes.clone(), *token, layout.clone()));
             targets.push(Target {
                 pictures: gpu.pictures(&layout)?,
                 planes,
@@ -238,11 +252,12 @@ impl<C: Codec> HybridDecoder<C> {
         let ready = slot.finish()?;
         let decoded = decoded.into_iter();
         Ok(decoded
-            .map(|(planes, token, order, reorder)| Decoded {
+            .map(|(planes, token, layout)| Decoded {
                 frame: HybridFrame { planes, ready },
                 token,
-                order,
-                reorder,
+                order: layout.order,
+                reorder: layout.reorder,
+                shown: layout.shown,
             })
             .collect())
     }
@@ -260,19 +275,20 @@ impl<C: Codec> HybridDecoder<C> {
         let (slot, decoded) = self.running.pop_front().expect("front was present");
         self.gpu.idle.push(slot);
         for picture in decoded {
-            let reorder = picture.reorder;
-            self.waiting.push(picture);
-            self.bump(reorder);
+            let (reorder, epoch) = (picture.reorder, picture.order.0);
+            if picture.shown {
+                self.waiting.push(picture);
+            }
+            self.bump(reorder, epoch);
         }
         Ok(())
     }
 
     /// Output pictures, the first in output order first, until at most `keep` wait and
-    /// none of them is before a newer IDR picture.
-    fn bump(&mut self, keep: usize) {
-        let newest = self.waiting.iter().map(|d| d.order.0).max();
+    /// none of them is before `epoch`, that of the newest picture, which may not be shown.
+    fn bump(&mut self, keep: usize, epoch: u64) {
         while let Some((i, first)) = self.waiting.iter().enumerate().min_by_key(|(_, d)| d.order)
-            && (self.waiting.len() > keep || Some(first.order.0) < newest)
+            && (self.waiting.len() > keep || first.order.0 < epoch)
         {
             let decoded = self.waiting.swap_remove(i);
             self.output.push_back((decoded.frame, decoded.token));

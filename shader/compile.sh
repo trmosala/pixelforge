@@ -19,7 +19,7 @@ FILE_SIZE=$(stat -c%s "$SPV_PATH" 2>/dev/null || stat -f%z "$SPV_PATH" 2>/dev/nu
 echo "Written $FILE_SIZE bytes to $SPV_PATH"
 
 # The passes of the hybrid H.264 and H.265 decoders.
-for passes in "h264 residual intra output filter inter" "h265 residual intra deblock output"; do
+for passes in "h264 residual intra output filter inter" "h265 residual intra deblock output inter"; do
     read -r codec names <<< "$passes"
     pass=0
     for name in $names; do

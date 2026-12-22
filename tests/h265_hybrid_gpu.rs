@@ -1,5 +1,5 @@
 //! The hybrid H.265 decoder's reconstruction against FFmpeg's software decoder, sample for
-//! sample: all-intra streams, with and without in-loop filters.
+//! sample: all-intra streams, with and without in-loop filters, then long-GOP ones.
 #[allow(dead_code)]
 mod common;
 
@@ -274,5 +274,261 @@ fn matches_ffmpeg() -> TestResult {
             "sample adaptive offsets"
         );
     }
+    Ok(())
+}
+
+/// Name, source, pixel format and x265 parameters of the long-GOP streams. Between them: P
+/// only, B pyramids, explicit weights for P and B, every prediction unit shape down to 8x4 and
+/// 4x8, transforms split with their prediction units, both layouts at every depth, cropped
+/// sizes, constrained intra prediction, open GOPs, several slices, wavefronts, small tree
+/// blocks, motion past the picture's edges, lossless units, and the in-loop filters off.
+const LONG_GOP: [(&str, &str, &str, &str); 16] = [
+    ("420-8-p", "322x202:8", "yuv420p", "bframes=0:ref=3"),
+    (
+        "420-8-b",
+        "322x202:8",
+        "yuv420p",
+        "bframes=4:b-pyramid=1:ref=4",
+    ),
+    (
+        "420-8-shapes",
+        "416x240:6",
+        "yuv420p",
+        "rect=1:amp=1:ctu=32:min-cu-size=8:rd=6",
+    ),
+    (
+        "420-8-weighted",
+        "320x240:4:fade",
+        "yuv420p",
+        "bframes=3:weightp=1:weightb=1",
+    ),
+    (
+        "422-8-weighted",
+        "320x240:4:fade",
+        "yuv422p",
+        "bframes=3:weightp=1:weightb=1",
+    ),
+    (
+        "420-10-weighted",
+        "320x240:4:fade",
+        "yuv420p10le",
+        "bframes=0:weightp=1",
+    ),
+    (
+        "422-10-weighted",
+        "322x202:4:fade",
+        "yuv422p10le",
+        "bframes=3:weightp=1:weightb=1",
+    ),
+    (
+        "422-10-shapes",
+        "322x202:6",
+        "yuv422p10le",
+        "rect=1:amp=1:ctu=64:tu-inter-depth=3:rd=6",
+    ),
+    (
+        "422-10-wavefronts",
+        "416x240:8",
+        "yuv422p10le",
+        "wpp=1:ctu=16:bframes=3:ref=4",
+    ),
+    (
+        "422-10-slices",
+        "416x240:8",
+        "yuv422p10le",
+        "slices=4:ctu=16:bframes=3",
+    ),
+    (
+        "422-10-constrained",
+        "322x202:20",
+        "yuv422p10le",
+        "constrained-intra=1:bframes=2",
+    ),
+    (
+        "422-10-open",
+        "322x202:8",
+        "yuv422p10le",
+        "open-gop=1:keyint=8:min-keyint=8:bframes=3",
+    ),
+    (
+        "422-10-unfiltered",
+        "322x202:8",
+        "yuv422p10le",
+        "no-deblock=1:no-sao=1:bframes=3",
+    ),
+    (
+        "422-10-lossless",
+        "322x202:4",
+        "yuv422p10le",
+        "cu-lossless=1:bframes=2",
+    ),
+    ("422-12-b", "322x202:8", "yuv422p12le", "bframes=3:rect=1"),
+    (
+        "420-12-b",
+        "322x202:8",
+        "yuv420p12le",
+        "bframes=3:amp=1:rect=1",
+    ),
+];
+
+/// Encodes twenty pictures of a moving test pattern and returns the stream's path.
+fn long_gop(name: &str, source: &str, format: &str, params: &str) -> TestResult<String> {
+    let mut parts = source.split(':');
+    let (size, noise) = (parts.next().unwrap(), parts.next().unwrap());
+    let path =
+        common::scratch_dir("h265-hybrid").join(format!("{name}-{}.265", std::process::id()));
+    let path = path.to_str().ok_or("scratch path")?.to_owned();
+    let fade = parts.next().map_or("", |_| ",fade=in:0:16");
+    // The pattern also moves as a whole, out of the picture and back.
+    let source = format!(
+        "testsrc2=s=640x480:r=30,crop={}:'80+70*sin(n/2)':'60+50*cos(n/3)'{fade},noise=alls={noise}:allf=t,format={format}",
+        size.replace('x', ":")
+    );
+    let params = format!("log-level=error:qp=28:{params}");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", &source, "-frames:v", "20", "-c:v", "libx265", "-preset", "slower",
+        "-x265-params", &params, "-f", "hevc", "-y", &path,
+    ])?;
+    Ok(path)
+}
+
+/// The decoded planes one after another, in output order, with their tokens.
+fn drain(decoder: &mut HybridDecoder) -> TestResult<(Vec<u16>, Vec<u64>)> {
+    let (mut codes, mut tokens) = (Vec::new(), Vec::new());
+    while let Some((mut frame, token)) = decoder.try_next_frame()? {
+        tokens.push(token);
+        for plane in decoder.download(&mut frame)? {
+            codes.extend(plane);
+        }
+    }
+    Ok((codes, tokens))
+}
+
+#[test]
+#[ignore = "requires Vulkan compute and an ffmpeg with libx265"]
+fn long_gop_matches_ffmpeg() -> TestResult {
+    let mut decoder = HybridDecoder::new(context()?, FOUR, FOUR)?;
+    for (name, source, format, params) in LONG_GOP {
+        let path = long_gop(name, source, format, params)?;
+        let result = matches(&mut decoder, name, &path, format.ends_with("le"));
+        std::fs::remove_file(&path)?;
+        assert_eq!(result?, 20, "{name}");
+    }
+    // Hand-made ones of I_PCM: make_pcm_fixtures.py.
+    let path = "tests/data/h265_hybrid/pcm_inner_edge.265";
+    let path = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
+    matches(&mut decoder, "pcm_inner_edge", &path, false)?;
+    // FFmpeg has 102 and 154 at this edge. By 8.7.2.5.5 it has 109 and 147, as NVIDIA's decoder
+    // gives for a larger picture with it.
+    let edge = access_units(include_bytes!("data/h265_hybrid/pcm_chroma_edge.265"));
+    decoder.decode(edge[0], 0)?;
+    decoder.flush()?;
+    let (codes, _) = drain(&mut decoder)?;
+    let row = [96, 96, 96, 96, 96, 96, 96, 109, 147, 160, 160, 160, 160, 160, 160, 160];
+    assert_eq!(codes[32 * 16..][..16], row);
+    Ok(())
+}
+
+/// Decodes the stream at `path`, all of whose pictures are shown, and compares every sample with
+/// FFmpeg's, in output order. Returns the number of pictures.
+fn matches(decoder: &mut HybridDecoder, name: &str, path: &str, deep: bool) -> TestResult<usize> {
+    let reference = ffmpeg(&["-i", path, "-f", "rawvideo", "pipe:1"])?;
+    let stream = std::fs::read(path)?;
+    let units = access_units(&stream);
+    for (unit, token) in units.iter().zip(0..) {
+        decoder.decode(unit, token)?;
+    }
+    decoder.flush()?;
+    let (codes, mut tokens) = drain(decoder)?;
+    tokens.sort_unstable();
+    assert!(tokens.iter().copied().eq(0..units.len() as u64), "{name}");
+    let reference: Vec<u16> = match deep {
+        true => reference
+            .chunks(2)
+            .map(|two| u16::from_le_bytes([two[0], two[1]]))
+            .collect(),
+        false => reference.iter().map(|&code| code.into()).collect(),
+    };
+    assert_eq!(codes.len(), reference.len(), "{name}");
+    let wrong = codes.iter().zip(&reference).filter(|(a, b)| a != b);
+    assert_eq!(wrong.count(), 0, "{name}: samples that differ");
+    Ok(units.len())
+}
+
+/// A picture that waits to be shown goes out once a new sequence starts, also when that starts
+/// with a picture that is not shown.
+#[test]
+#[ignore = "requires Vulkan compute"]
+fn a_hidden_picture_ends_the_sequence_before() -> TestResult {
+    let units = access_units(include_bytes!("data/h265_hybrid/hidden_idr.265"));
+    let mut decoder = HybridDecoder::new(context()?, FOUR, NonZeroUsize::MIN)?;
+    // One in flight: the second hidden picture waits for the first. No flush.
+    decoder.decode(units[0], 0)?;
+    decoder.decode(units[1], 1)?;
+    decoder.decode(units[1], 2)?;
+    let (mut frame, token) = decoder.try_next_frame()?.ok_or("still held back")?;
+    assert_eq!(token, 0);
+    assert!(
+        decoder.download(&mut frame)?[0]
+            .iter()
+            .all(|&code| code == 50)
+    );
+    decoder.flush()?;
+    assert!(decoder.try_next_frame()?.is_none());
+    Ok(())
+}
+
+/// After a reset nothing of the old position is shown or predicted from: decoding starts at a
+/// picture with random access, and leaves out those that need pictures before it.
+#[test]
+#[ignore = "requires Vulkan compute and an ffmpeg with libx265"]
+fn a_reset_starts_at_random_access() -> TestResult {
+    let path = long_gop(
+        "seek",
+        "322x202:8",
+        "yuv422p10le",
+        "open-gop=1:keyint=8:min-keyint=8:scenecut=0:bframes=3:b-adapt=0",
+    )?;
+    let stream = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    let units = access_units(&stream);
+    // The access units that hold a clean random access picture (type 21).
+    let clean: Vec<usize> = (0..units.len())
+        .filter(|&i| {
+            units[i]
+                .windows(4)
+                .any(|four| four[..3] == [0, 0, 1] && four[3] >> 1 == 21)
+        })
+        .collect();
+    let start = *clean.first().ok_or("no open GOP")?;
+
+    let mut decoder = HybridDecoder::new(context()?, FOUR, FOUR)?;
+    for (unit, token) in units.iter().zip(0..) {
+        decoder.decode(unit, token)?;
+    }
+    decoder.flush()?;
+    let (whole, order) = drain(&mut decoder)?;
+    let size = whole.len() / units.len();
+
+    // Some pictures are still being decoded.
+    for (unit, token) in units[..5].iter().zip(0..) {
+        decoder.decode(unit, token)?;
+    }
+    decoder.reset()?;
+    assert!(decoder.try_next_frame()?.is_none());
+    // One that needs earlier pictures is left out.
+    decoder.decode(units[1], 1)?;
+    for (unit, token) in units.iter().zip(0..).skip(start) {
+        decoder.decode(unit, token)?;
+    }
+    decoder.flush()?;
+    let (codes, tokens) = drain(&mut decoder)?;
+    // In output order the first is the random access picture; what is shown before it in the
+    // whole stream but coded after it was left out.
+    let from = order.iter().position(|&t| t == start as u64).unwrap();
+    assert!(order[..from].iter().any(|&t| t > start as u64));
+    assert_eq!(tokens, order[from..]);
+    assert!(codes == whole[from * size..], "samples after the reset");
     Ok(())
 }

@@ -355,7 +355,39 @@ fn a_dependent_slice_segment_needs_a_slice() {
         ];
         let mut layout = Layout::new(NalType::IdrNLp, sequence(), pps.clone()).unwrap();
         let nal = parser::iter_nal_units(&nal).next().unwrap();
-        let error = layout.segment(&nal).unwrap_err().to_string();
+        let error = layout.segment(&nal, None).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
     }
+}
+
+/// Pictures wait for the motion of the one before them. One refused after it began, for the
+/// wavefront rows that its last slice segment had, must not be waited for.
+#[test]
+fn nobody_waits_for_a_refused_picture() {
+    let stream = include_bytes!("../../../../tests/data/h265_hybrid/wpp_422_10_ctu16_slices.265");
+    let units = access_units(stream);
+    let mut decoder = EntropyDecoder::new(NonZeroUsize::new(2).unwrap(), false).unwrap();
+    decoder.dpb = Some(Dpb::default());
+    let (mut refused, mut whole) = (0, 0);
+    for short in 1..units.len() {
+        decoder.reset();
+        for (i, &unit) in units.iter().enumerate() {
+            let last = unit.windows(3).rposition(|three| three == [0, 0, 1]);
+            let unit = match i == short {
+                true => &unit[..last.unwrap()],
+                false => unit,
+            };
+            let taken = decoder.submit(unit);
+            refused += u32::from(i == short && taken.is_err());
+        }
+        let start = std::time::Instant::now();
+        while decoder.pending() > 0 {
+            assert!(start.elapsed().as_secs() < 20, "a task waits in vain");
+            if decoder.ready() {
+                whole += u32::from(decoder.receive().unwrap().is_ok());
+            }
+            std::thread::yield_now();
+        }
+    }
+    assert!(refused > 0 && whole > 0, "{refused} refused, {whole} whole");
 }

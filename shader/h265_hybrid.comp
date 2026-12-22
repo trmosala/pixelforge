@@ -4,12 +4,13 @@
 // PASS 0 (h265_residual.spv) scales and transforms transform blocks of one size, as many in a
 // workgroup as have 64 rows. Every block of the picture at once.
 // PASS 1 (h265_intra.spv) predicts the intra blocks of one coding tree block and adds the
-// residual, level by level. One wave of tree blocks (x, y) with x + 2 * y == pc.wave at a
-// time.
+// residual, level by level. One wave of tree blocks at a time, none of which reads another.
 // PASS 2 (h265_deblock.spv) is the deblocking filter of 64x64 luma samples and their chroma,
 // for vertical edges and then for horizontal ones. The whole picture at once.
-// PASS 3 (h265_output.spv) is the sample adaptive offset, and writes the visible rectangle to
-// the frame's planes.
+// PASS 3 (h265_output.spv) is the sample adaptive offset. It writes the visible rectangle to
+// the frame's planes, and all of a picture that others refer to to the picture buffer.
+// PASS 4 (h265_inter.spv) predicts the 8x8 luma samples and their chroma that a workgroup is
+// for from other pictures, and adds the residual. The whole picture at once, before PASS 1.
 //
 // Samples are two to a word, the even column in the low half. Blocks start on even columns, so
 // no two invocations write one word. A block's residual is where its samples go.
@@ -24,8 +25,10 @@ layout(local_size_x = 128) in;
 #elif PASS == 2
 // One for four samples along an edge.
 layout(local_size_x = 128) in;
-#else
+#elif PASS == 3
 layout(local_size_x = 8, local_size_y = 8) in;
+#else
+layout(local_size_x = 64) in;
 #endif
 
 const uint SCALES = 4064;
@@ -34,25 +37,28 @@ layout(std430, binding = 0) readonly buffer Metadata {
     uint scale[SCALES];
     // Of every tree block, in raster order (gpu.rs): where its levels start in the lists; how
     // many it has, and from bit 16 on the words of its levels and blocks; its filter word; two
-    // words of sample adaptive offset for each component; a byte for each 8x8 luma samples;
-    // and a word for each 8 columns and rows with their edges.
+    // words of sample adaptive offset for each component; where its prediction units start in
+    // the lists, and the weights of its slice, or 0; and the cells of plan.rs: a word for each
+    // 8x8 luma samples, and two for each 8 columns and rows with their edges.
     uint records[];
 };
 layout(std430, binding = 1) readonly buffer Coefficients { uint coefficients[]; };
 layout(std430, binding = 2) buffer Work { uint work[]; };
+// Pictures that others refer to, each as `work` has it.
+layout(std430, binding = 3) buffer Pictures { uint pictures[]; };
 layout(binding = 4, r32ui) uniform writeonly uimage2D planes[3];
 layout(std430, binding = 5) readonly buffer Lists { uint lists[]; };
 layout(push_constant) uniform Constants {
     uvec2 size;         // in luma samples
+    uvec2 crop;         // the visible rectangle's first luma sample
     uint chroma;        // ChromaArrayType, 1 or 2
     uint depth[2];      // luma, chroma
-    uint wave;
-    uvec2 crop;         // the visible rectangle's first luma sample
     uint first;         // where the pass's list starts, and its blocks
     uint count;
     uint ctbLog2;
     uint flags;
     int chromaOffset[2]; // pps_cb_qp_offset and pps_cr_qp_offset
+    uint region;        // the picture's in the picture buffer, or all ones
 } pc;
 // Reference samples are smoothed; the strong smoothing is on; some coding units may be exempt
 // from the filters.
@@ -67,25 +73,37 @@ uint wordOf(uint c, uvec2 at) {
     uint start = c == 0 ? 0 : pc.size.x * pc.size.y + (c - 1) * plane.x * plane.y;
     return (start + at.y * plane.x + at.x) / 2;
 }
+// Where a region of the picture buffer starts.
+uint regionOf(uint region) {
+    return region * (pc.chroma == 1 ? pc.size.x * pc.size.y / 4 * 3 : pc.size.x * pc.size.y);
+}
 int half16(uint both, int x) { return int((x & 1) != 0 ? both >> 16 : both & 0xffff); }
 int sampleAt(uint c, ivec2 at) { return half16(work[wordOf(c, uvec2(at))], at.x); }
 
-const uint FILTER = 2, OFFSETS = 3, CELLS = 9;
+const uint FILTER = 2, OFFSETS = 3, MOTION = 9, WEIGHTS = 10, CELLS = 11;
 uint columnsOf() { return (pc.size.x + (1 << pc.ctbLog2) - 1) >> pc.ctbLog2; }
 // The record of the tree block in a column and row.
 uint recordOf(uvec2 at) {
     uint cells = 1u << (pc.ctbLog2 - 3);
-    return (at.y * columnsOf() + at.x) * (CELLS + cells * cells / 4 + cells);
+    return (at.y * columnsOf() + at.x) * (CELLS + cells * cells + 2 * cells);
 }
 // Of a tree block's filter word: whether it is deblocked, whether filters may read its
 // neighbour by (dx, dy) from -1 to 1, and slice_beta_offset_div2 and slice_tc_offset_div2.
 const uint DEBLOCK = 1;
 bool mayRead(uint filter_, ivec2 to) { return ((filter_ >> (4 * (to.y + 1) + to.x + 2)) & 1) != 0; }
-// The byte of the 8x8 luma samples at a place: Qp'Y, and 128 if they are exempt.
+// The word of the 8x8 luma samples at a place: Qp'Y; whether the filters leave them alone; their
+// prediction unit in the tree block, and 1 or 2 if the next one has the lower or the right half;
+// whether they are intra predicted; and whether there is a residual for each 4x4 luma samples,
+// and for the upper and the lower 4 rows of Cb and of Cr.
+const uint QP = 127, KEEP = 128, INTRA = 1 << 17;
 uint cellAt(uvec2 luma) {
     uvec2 within = (luma & ((1u << pc.ctbLog2) - 1)) >> 3;
-    uint index = (within.y << (pc.ctbLog2 - 3)) + within.x;
-    return (records[recordOf(luma >> pc.ctbLog2) + CELLS + index / 4] >> (8 * (index & 3))) & 255;
+    return records[recordOf(luma >> pc.ctbLog2) + CELLS + (within.y << (pc.ctbLog2 - 3)) + within.x];
+}
+// Where the words of the prediction unit at a luma place start in the lists.
+uint motionAt(uvec2 luma, uint cell) {
+    uint split = (cell >> 15) & 3, next = split == 0 ? 0 : split == 1 ? luma.y >> 2 & 1 : luma.x >> 2 & 1;
+    return records[recordOf(luma >> pc.ctbLog2) + MOTION] + 3 * (((cell >> 8) & 127) + next);
 }
 
 #if PASS == 0
@@ -213,6 +231,10 @@ void main() {
 
 #elif PASS == 1
 
+// constrained_intra_pred_flag in a picture with inter predicted blocks: their samples are not
+// available.
+layout(constant_id = 0) const uint CONSTRAINED = 0;
+
 // The tree block, luma in rows of 64 and Cb and Cr in rows of 32: its residual, until the
 // samples take its place.
 shared uint tile[4096];
@@ -286,14 +308,36 @@ uint find(inout uint i, uint counts, uint blocks, uvec4 each, uint column, uint 
 int lowest, highest;
 uint around;
 
+ivec2 positionOf(int at) {
+    int from = at - 2 * side;
+    return corner + (from < 0 ? ivec2(-1, -from - 1) : ivec2(from - 1, -1));
+}
+
+// If CONSTRAINED: whether a sample is of a block that is available and intra predicted.
+bool present(int at) {
+    if ((at > 2 * side && at <= 3 * side && (around & ABOVE) == 0) || (at == 2 * side && (around & CORNER) == 0))
+        return false;
+    ivec2 luma = (origin + positionOf(at)) * (component == 0 ? ivec2(1) : ivec2(2, pc.chroma == 1 ? 2 : 1));
+    return (cellAt(uvec2(luma)) & INTRA) != 0;
+}
+
 // The reference sample at a place counted from the corner: down the left side below 0, along
 // the row above over 0. 8.4.4.2.2 puts the nearest one before it for one that is missing.
 int raw(int place) {
     int at = clamp(place + 2 * side, lowest, highest);
-    if (at > 2 * side && at <= 3 * side && (around & ABOVE) == 0) at = 2 * side;
-    if (at == 2 * side && (around & CORNER) == 0) at = 2 * side - 1;
-    int from = at - 2 * side;
-    ivec2 position = corner + (from < 0 ? ivec2(-1, -from - 1) : ivec2(from - 1, -1));
+    if (CONSTRAINED != 0) {
+        int start = at;
+        while (at >= lowest && !present(at)) --at;
+        if (at < lowest) {
+            at = start + 1;
+            while (at <= highest && !present(at)) ++at;
+            if (at > highest) return 1 << (pc.depth[min(component, 1)] - 1);
+        }
+    } else {
+        if (at > 2 * side && at <= 3 * side && (around & ABOVE) == 0) at = 2 * side;
+        if (at == 2 * side && (around & CORNER) == 0) at = 2 * side - 1;
+    }
+    ivec2 position = positionOf(at);
     if (position.x >= 0 && position.y >= 0)
         return half16(tile[tileWord(component, uvec2(position))], position.x);
     int first = component == 0 ? 0 : 64 + 129 * int(component), row = component == 0 ? 129 : 65;
@@ -366,15 +410,13 @@ int predicted(ivec2 at, int sum, int most) {
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
-    uint columns = columnsOf();
-    // This workgroup's tree block of the wave, from the wave's highest row.
-    uint firstRow = pc.wave < columns ? 0 : (pc.wave - columns) / 2 + 1;
-    uint y = firstRow + gl_WorkGroupID.x, x = pc.wave - 2 * y;
+    uint address = lists[pc.first + gl_WorkGroupID.x], columns = columnsOf();
+    uint x = address % columns, y = address / columns;
     uint record = recordOf(uvec2(x, y));
     uvec2 tree = uvec2(records[record], records[record + 1]);
     uint levels = tree.y & 0xffff, blocks = levels;
     for (uint i = lane; i < tree.y >> 16; i += gl_WorkGroupSize.x)
-        plan[i] = lists[pc.first + tree.x + i];
+        plan[i] = lists[tree.x + i];
     for (uint i = lane; i < 193 + 2 * 129; i += gl_WorkGroupSize.x) {
         uint c = i < 193 ? 0 : (i - 193) / 129 + 1;
         int at = int(c == 0 ? i : (i - 193) % 129), row = c == 0 ? 129 : 65;
@@ -390,6 +432,8 @@ void main() {
         // As tileWord has them.
         uint c = i < 2048 ? 0 : i / 1024 - 1;
         uvec2 at = c == 0 ? uvec2(2 * (i & 31), i >> 5) : uvec2(2 * (i & 15), (i & 1023) >> 4);
+        // Past a smaller tree block are ones that may be of this wave.
+        if (any(greaterThanEqual(at, treeBlock(c, 1, 1)))) continue;
         at += treeBlock(c, x, y);
         if (all(lessThan(at, planeSize(c)))) tile[i] = work[wordOf(c, at)];
     }
@@ -453,15 +497,32 @@ const int TC[54] = int[](
 // Table 8-10 from 30 to 42.
 const int CHROMA_QP[13] = int[](29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37);
 
-// Whether the edge at a luma place, on the 8x8 grid, is one of a transform block that is to be
-// filtered.
-bool isEdge(uvec2 luma, uint record) {
+bool far(uint a, uint b) {
+    ivec2 apart = ivec2(int(a) << 16 >> 16, int(a) >> 16) - ivec2(int(b) << 16 >> 16, int(b) >> 16);
+    return any(greaterThanEqual(abs(apart), ivec2(4)));
+}
+
+// bS (8.7.2.4) of the edge at a luma place, on the 8x8 grid, between two cells. 0 also where it
+// is none, or is not to be filtered.
+int strength(uvec2 luma, uint record, uint cellP, uint cellQ) {
     uint filter_ = records[record + FILTER];
     uvec2 within = (luma & ((1u << pc.ctbLog2) - 1)) >> 2;
     uint over = HORIZONTAL != 0 ? within.y : within.x, along = HORIZONTAL != 0 ? within.x + 16 : within.y;
-    if ((filter_ & DEBLOCK) == 0 || (over == 0 && !mayRead(filter_, -ACROSS))) return false;
-    uint cells = 1u << (pc.ctbLog2 - 3);
-    return ((records[record + CELLS + cells * cells / 4 + over / 2] >> along) & 1) != 0;
+    if ((filter_ & DEBLOCK) == 0 || (over == 0 && !mayRead(filter_, -ACROSS))) return 0;
+    uint cells = 1u << (pc.ctbLog2 - 3), edges = record + CELLS + cells * cells + over / 2;
+    bool transform = ((records[edges] >> along) & 1) != 0;
+    if (!transform && ((records[edges + cells] >> along) & 1) == 0) return 0;
+    if (((cellP | cellQ) & INTRA) != 0) return 2;
+    uvec2 q = luma >> 2 & 1, p = uvec2(ivec2(luma) - ACROSS) >> 2 & 1;
+    if (transform && (((cellP >> (18 + p.x + 2 * p.y)) | (cellQ >> (18 + q.x + 2 * q.y))) & 1) != 0) return 1;
+    uint a = motionAt(uvec2(ivec2(luma) - ACROSS), cellP), b = motionAt(luma, cellQ);
+    if (a == b) return 0;
+    uvec3 one = uvec3(lists[a], lists[a + 1], lists[a + 2]), two = uvec3(lists[b], lists[b + 1], lists[b + 2]);
+    // The pictures, 31 for none, whose vector is zero. The same ones, in the same lists or not?
+    uvec2 oneOf = uvec2(one.z & 31, one.z >> 5 & 31), twoOf = uvec2(two.z & 31, two.z >> 5 & 31);
+    bool near = oneOf == twoOf && !far(one.x, two.x) && !far(one.y, two.y);
+    bool crossed = oneOf == twoOf.yx && !far(one.x, two.y) && !far(one.y, two.x);
+    return near || crossed ? 0 : 1;
 }
 
 // The samples over the edge from p3 to q3 (or p1 to q1 for chroma), of four lines.
@@ -485,15 +546,16 @@ void store(uint c, ivec2 at, int reach) {
 
 void luma(uvec2 at) {
     if (any(greaterThanEqual(at, pc.size))) return;
+    // Those of the picture have no block before them, and mayRead says so.
     uint record = recordOf(at >> pc.ctbLog2);
-    if (!isEdge(at, record)) return;
+    uint cellP = cellAt(uvec2(max(ivec2(at) - ACROSS, ivec2(0)))), cellQ = cellAt(at);
+    int bS = strength(at, record, cellP, cellQ);
+    if (bS == 0) return;
     uint filter_ = records[record + FILTER];
     int over = int(pc.depth[0]) - 8;
-    uint cellP = cellAt(uvec2(ivec2(at) - ACROSS)), cellQ = cellAt(at);
-    int qp = (int(cellP & 127) + int(cellQ & 127) - 12 * over + 1) >> 1;
+    int qp = (int(cellP & QP) + int(cellQ & QP) - 12 * over + 1) >> 1;
     int beta = BETA[clamp(qp + 2 * (int((filter_ >> 16) & 15) - 6), 0, 51)] << over;
-    // bS is 2.
-    int tc = TC[clamp(qp + 2 + 2 * (int((filter_ >> 20) & 15) - 6), 0, 53)] << over;
+    int tc = TC[clamp(qp + 2 * (bS - 1) + 2 * (int((filter_ >> 20) & 15) - 6), 0, 53)] << over;
     load(0, ivec2(at), 4);
     // 8.7.2.5.3
     int dp = 0, dq = 0;
@@ -507,7 +569,7 @@ void luma(uvec2 at) {
             && abs(s[3][k] - s[4][k]) < (5 * tc + 1) >> 1;
     }
     if (dp + dq >= beta) return;
-    bool keepP = cellP >= 128, keepQ = cellQ >= 128;
+    bool keepP = (cellP & KEEP) != 0, keepQ = (cellQ & KEEP) != 0;
     int side = (beta + (beta >> 1)) >> 3, most = (1 << pc.depth[0]) - 1;
     for (int k = 0; k < 4; ++k) {
         int p3 = s[0][k], p2 = s[1][k], p1 = s[2][k], p0 = s[3][k];
@@ -545,10 +607,10 @@ void chroma(uint c, uvec2 at) {
     if (any(greaterThanEqual(at, planeSize(c)))) return;
     uvec2 luma = uvec2(at.x * 2, pc.chroma == 1 ? at.y * 2 : at.y);
     uint record = recordOf(luma >> pc.ctbLog2);
-    if (!isEdge(luma, record)) return;
+    uint cellP = cellAt(uvec2(max(ivec2(luma) - ACROSS, ivec2(0)))), cellQ = cellAt(luma);
+    if (strength(luma, record, cellP, cellQ) != 2) return;
     int over = int(pc.depth[0]) - 8;
-    uint cellP = cellAt(uvec2(ivec2(luma) - ACROSS)), cellQ = cellAt(luma);
-    int qp = ((int(cellP & 127) + int(cellQ & 127) - 12 * over + 1) >> 1) + pc.chromaOffset[c - 1];
+    int qp = ((int(cellP & QP) + int(cellQ & QP) - 12 * over + 1) >> 1) + pc.chromaOffset[c - 1];
     // For 4:2:0 FFmpeg stops at 57 first, which neither 8.7.2.5.5 nor NVIDIA's decoder does.
     if (pc.chroma != 1) qp = min(qp, 51);
     else if (qp >= 30) qp = qp < 43 ? CHROMA_QP[qp - 30] : qp - 6;
@@ -559,8 +621,8 @@ void chroma(uint c, uvec2 at) {
     for (int k = 0; k < 4; ++k) {
         int p1 = s[0][k], p0 = s[1][k], q0 = s[2][k], q1 = s[3][k];
         int delta = clamp((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc);
-        if (cellP < 128) s[1][k] = clamp(p0 + delta, 0, most);
-        if (cellQ < 128) s[2][k] = clamp(q0 - delta, 0, most);
+        if ((cellP & KEEP) == 0) s[1][k] = clamp(p0 + delta, 0, most);
+        if ((cellQ & KEEP) == 0) s[2][k] = clamp(q0 - delta, 0, most);
     }
     store(c, ivec2(at), 2);
 }
@@ -576,7 +638,7 @@ void main() {
     if (at.y < rows) chroma(c, gl_WorkGroupID.xy * uvec2(32, rows) + at);
 }
 
-#else
+#elif PASS == 3
 
 // The sample at a place after 8.7.3.2.
 uint offset(uint c, ivec2 at) {
@@ -585,7 +647,7 @@ uint offset(uint c, ivec2 at) {
     uvec2 luma = uvec2(at) << shift;
     uint record = recordOf(luma >> pc.ctbLog2), state = records[record + OFFSETS + 2 * c];
     uint kind = state & 3, class_ = state >> 2;
-    if (kind == 0 || ((pc.flags & EXEMPT) != 0 && cellAt(luma) >= 128)) return value;
+    if (kind == 0 || ((pc.flags & EXEMPT) != 0 && (cellAt(luma) & KEEP) != 0)) return value;
     int index;
     if (kind == 1) {
         // From sao_band_position on.
@@ -612,15 +674,161 @@ uint offset(uint c, ivec2 at) {
     return uint(clamp(value + by, 0, (1 << pc.depth[min(c, 1)]) - 1));
 }
 
+// Two samples side by side, for the picture buffer too.
+uvec2 finish(uint c, ivec2 at) {
+    uvec2 value = uvec2(offset(c, at), offset(c, at + ivec2(1, 0)));
+    if (pc.region != 0xffffffff) pictures[regionOf(pc.region) + wordOf(c, uvec2(at))] = value.x | value.y << 16;
+    return value;
+}
+
 void main() {
-    ivec2 to = ivec2(gl_GlobalInvocationID.xy), crop = ivec2(pc.crop);
-    // Constant indices: a device need not index storage images dynamically.
-    if (all(lessThan(to, imageSize(planes[0])))) imageStore(planes[0], to, uvec4(offset(0, to + crop)));
-    if (all(lessThan(to, imageSize(planes[1])))) {
-        crop /= ivec2(2, pc.chroma == 1 ? 2 : 1);
-        imageStore(planes[1], to, uvec4(offset(1, to + crop)));
-        imageStore(planes[2], to, uvec4(offset(2, to + crop)));
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy) * ivec2(2, 1);
+    if (any(greaterThanEqual(at, ivec2(pc.size)))) return;
+    uvec2 value = finish(0, at);
+    ivec2 to = at - ivec2(pc.crop);
+    // Constant indices: a device need not index storage images dynamically. Writes outside the
+    // image have no effect.
+    imageStore(planes[0], to, uvec4(value.x));
+    imageStore(planes[0], to + ivec2(1, 0), uvec4(value.y));
+    if (any(greaterThanEqual(at, ivec2(planeSize(1))))) return;
+    to = at - ivec2(pc.crop) / ivec2(2, pc.chroma == 1 ? 2 : 1);
+    value = finish(1, at);
+    imageStore(planes[1], to, uvec4(value.x));
+    imageStore(planes[1], to + ivec2(1, 0), uvec4(value.y));
+    value = finish(2, at);
+    imageStore(planes[2], to, uvec4(value.x));
+    imageStore(planes[2], to + ivec2(1, 0), uvec4(value.y));
+}
+
+#else
+
+// 8.5.3.3.3.2 and 8.5.3.3.3.3.
+const int LUMA[4 * 8] = int[](
+    0, 0, 0, 64, 0, 0, 0, 0,
+    -1, 4, -10, 58, 17, -5, 1, 0,
+    -1, 4, -11, 40, 40, -11, 4, -1,
+    0, 1, -5, 17, 58, -10, 4, -1
+);
+const int CHROMA[8 * 4] = int[](
+    0, 64, 0, 0,
+    -2, 58, 10, -2,
+    -4, 54, 16, -2,
+    -6, 46, 28, -4,
+    -4, 36, 36, -4,
+    -4, 28, 46, -6,
+    -2, 16, 54, -4,
+    -2, 10, 58, -2
+);
+
+// The samples that a block's prediction reads, 8 + 7 in each direction, or twice 4 + 3 by 8 + 3
+// for Cb and Cr; and the same after the horizontal filter.
+shared int raw[15 * 15];
+shared int across[15 * 8];
+shared int predicted[64];
+
+int tap(bool luma, int fraction, int i) { return luma ? LUMA[8 * fraction + i] : CHROMA[4 * fraction + i]; }
+
+// Predict luma, or Cb and Cr together, and add the residual.
+void predict(bool luma, uint cell, uint record) {
+    int lane = int(gl_LocalInvocationIndex);
+    ivec2 at = ivec2(gl_WorkGroupID.xy * 8), size = ivec2(8);
+    int taps = luma ? 8 : 4, components = luma ? 1 : 2, depth = int(pc.depth[luma ? 0 : 1]);
+    if (!luma) {
+        size = ivec2(4, pc.chroma == 1 ? 4 : 8);
+        at /= ivec2(2, pc.chroma == 1 ? 2 : 1);
     }
+    // This invocation's sample.
+    int c = luma ? 0 : lane >> 5;
+    ivec2 own = luma ? ivec2(lane & 7, lane >> 3) : ivec2(lane & 3, (lane & 31) >> 2);
+    // 4:2:0 has samples for half of the invocations. The others take a place that exists.
+    bool idle = own.y >= size.y;
+    if (idle) own.y = 0;
+    int columns = size.x + taps - 1, rows = size.y + taps - 1;
+    uint first = records[record + MOTION] + 3 * ((cell >> 8) & 127), split = (cell >> 15) & 3;
+    // The half of the block that the sample is in, if two prediction units share it.
+    int part = split == 0 ? 0 : split == 1 ? own.y / (size.y / 2) : own.x / (size.x / 2);
+    ivec2 both = ivec2(0);
+    for (int i = 0; i < (split == 0 ? 1 : 2); ++i) {
+        uvec3 motion = uvec3(lists[first + 3 * i], lists[first + 3 * i + 1], lists[first + 3 * i + 2]);
+        for (int l = 0; l < 2; ++l) {
+            uint region = (motion.z >> (5 * l)) & 31;
+            if (region == 31) continue;
+            ivec2 vector = ivec2(int(motion[l]) << 16 >> 16, int(motion[l]) >> 16), whole, fraction;
+            if (luma) {
+                whole = vector >> 2;
+                fraction = vector & 3;
+            } else {
+                // In eighths of a chroma sample.
+                if (pc.chroma == 2) vector.y *= 2;
+                whole = vector >> 3;
+                fraction = vector & 7;
+            }
+            ivec2 from = at + whole - (taps / 2 - 1), most = ivec2(planeSize(luma ? 0 : 1)) - 1;
+            uint start = regionOf(region);
+            for (int k = lane; k < components * columns * rows; k += 64) {
+                int which = k / (columns * rows), within = k % (columns * rows);
+                ivec2 place = clamp(from + ivec2(within % columns, within / columns), ivec2(0), most);
+                raw[k] = half16(pictures[start + wordOf(luma ? 0 : 1 + which, uvec2(place))], place.x);
+            }
+            barrier();
+            for (int k = lane; k < components * size.x * rows; k += 64) {
+                int which = k / (size.x * rows), within = k % (size.x * rows), sum = 0;
+                int base = which * columns * rows + within / size.x * columns + within % size.x;
+                for (int t = 0; t < taps; ++t) sum += tap(luma, fraction.x, t) * raw[base + t];
+                across[k] = sum >> (depth - 8);
+            }
+            barrier();
+            // Without a fraction this gives the samples times 2^(14 - depth), as 8-228 does.
+            if (part == i && !idle) {
+                int sum = 0, base = (c * rows + own.y) * size.x + own.x;
+                for (int t = 0; t < taps; ++t) sum += tap(luma, fraction.y, t) * across[base + t * size.x];
+                both[l] = sum >> 6;
+            }
+            barrier();
+        }
+    }
+    uint used = lists[first + 3 * part + 2], table = records[record + WEIGHTS];
+    bvec2 has = bvec2((used & 31) != 31, (used >> 5 & 31) != 31);
+    // 8.5.3.3.4.3, which with these values is 8.5.3.3.4.2.
+    ivec2 weight = ivec2(1), offset = ivec2(0);
+    int shift = 14 - depth;
+    uint plane = luma ? 0 : 1 + c;
+    if (table != 0) {
+        shift += int(lists[table] >> (luma ? 0 : 8)) & 7;
+        for (int l = 0; l < 2; ++l) {
+            int word = int(lists[table + 1 + 48 * l + 3 * ((used >> (10 + 4 * l)) & 15) + plane]);
+            weight[l] = word << 16 >> 16;
+            offset[l] = word >> 16;
+        }
+    }
+    int value;
+    if (has.x && has.y) {
+        value = (both.x * weight.x + both.y * weight.y + ((offset.x + offset.y + 1) << shift)) >> (shift + 1);
+    } else {
+        int l = has.x ? 0 : 1;
+        value = ((both[l] * weight[l] + (1 << (shift - 1))) >> shift) + offset[l];
+    }
+    int top = (1 << depth) - 1;
+    predicted[lane] = clamp(value, 0, top);
+    barrier();
+    if ((lane & 1) != 0 || idle) return;
+    uint word = wordOf(plane, uvec2(at + own));
+    uint coded = luma ? 18 + (own.x >> 2) + 2 * (own.y >> 2) : 22 + 2 * c + (own.y >> 2);
+    ivec2 two = ivec2(predicted[lane], predicted[lane + 1]);
+    if (((cell >> coded) & 1) != 0) {
+        int residual = int(work[word]);
+        two = clamp(two + ivec2(residual << 16 >> 16, residual >> 16), 0, top);
+    }
+    work[word] = uint(two.x) | uint(two.y) << 16;
+}
+
+void main() {
+    uvec2 luma = gl_WorkGroupID.xy * 8;
+    uint cell = cellAt(luma), record = recordOf(luma >> pc.ctbLog2);
+    if ((cell & INTRA) != 0) return;
+    predict(true, cell, record);
+    barrier();
+    predict(false, cell, record);
 }
 
 #endif

@@ -9,6 +9,7 @@
 //! spike (`strand-hevc-entropy-spike`, `shader/h265_entropy.comp`) does, so that the two can
 //! be compared. It costs time and is off when decoding.
 
+use super::motion::{Field, Lines, Motion, OwnField, Progress, SliceInter};
 use super::plan::{Around, Plan, Planner, Shape};
 use super::spec_tables::{CHROMA_422_MODE, context as ctx};
 use super::tables::{self, Contexts, PLACES, POSITION, SIGNIFICANT, STATES, SUB_BLOCKS};
@@ -203,7 +204,11 @@ pub(super) struct SliceInfo {
     pub pcm: Option<Pcm>,
     /// pcm_loop_filter_disabled_flag.
     pub pcm_unfiltered: bool,
+    /// constrained_intra_pred_flag.
+    pub constrained: bool,
     pub filter: SliceFilter,
+    /// Of a P or B slice, to derive its motion.
+    pub inter: Option<Arc<SliceInter>>,
 }
 
 /// What the in-loop filters need of a slice header.
@@ -226,6 +231,7 @@ impl SliceInfo {
             ctb_log2: self.ctb_log2,
             pcm_shift: [0, 1].map(|c| depth[c].saturating_sub(pcm[c])),
             pcm_unfiltered: self.pcm_unfiltered,
+            constrained: self.constrained && self.kind != Kind::I,
         }
     }
 }
@@ -320,14 +326,22 @@ enum Failure {
     End,
     Bits,
     Row,
+    Reference,
 }
 
 /// What stopped a substream.
 enum Step {
     /// It is over, or was cancelled.
     Done(bool),
-    /// The row above has to finish this many columns first.
-    Wait(u32),
+    /// Something else has to come first.
+    Wait(Wait),
+}
+
+enum Wait {
+    /// This many columns of the row above.
+    Row(Arc<Row>, u32),
+    /// The motion of the collocated picture, for the coding tree block at an address.
+    Field(Arc<Field>, usize),
 }
 
 /// The arithmetic decoder (9.3.2.6, 9.3.4.3). ivlOffset is the top nine bits of `value`. The
@@ -552,6 +566,10 @@ pub(super) struct Parser<const CHECK: bool> {
     unit: Unit,
     planner: Planner,
     shape: Shape,
+    /// Of a P or B slice whose motion is derived.
+    motion: Option<Box<Motion>>,
+    /// What the picture keeps of its motion for later ones.
+    field: Option<OwnField>,
 }
 
 /// `DC` prediction, which a neighbour without an intra mode counts as.
@@ -564,6 +582,8 @@ impl<const CHECK: bool> Parser<CHECK> {
     fn new(setup: Setup) -> Self {
         let qp = setup.info.qp;
         let shape = setup.info.shape();
+        let (ctb_log2, size) = (setup.info.ctb_log2, setup.info.size);
+        let lines = setup.lines.filter(|_| setup.info.inter.is_some());
         Self {
             info: setup.info,
             place: setup.place,
@@ -595,6 +615,11 @@ impl<const CHECK: bool> Parser<CHECK> {
             unit: Unit::default(),
             planner: Planner::default(),
             shape,
+            motion: lines.map(|lines| Box::new(Motion::new(lines, ctb_log2, size))),
+            field: setup.field.map(|field| OwnField {
+                field,
+                whole: false,
+            }),
         }
     }
 
@@ -1183,6 +1208,11 @@ impl<const CHECK: bool> Parser<CHECK> {
             }
         }
         self.symbols.predictions.push(out);
+        if let (Some(motion), Some(inter)) = (&mut self.motion, &self.info.inter) {
+            let unit = [self.unit.x, self.unit.y, 1 << self.unit.log2_size];
+            let words = &mut self.symbols.plan.motion;
+            motion.predict(inter, &out, unit, self.info.merge, words);
+        }
         merge
     }
 
@@ -1558,7 +1588,17 @@ impl<const CHECK: bool> Parser<CHECK> {
         } = self.place;
         let address = y * self.info.width + x;
         let left = x > columns.0 && (y > slice.1 || x > slice.0);
-        let up = y > top && (y - 1 > slice.1 || y - 1 == slice.1 && x >= slice.0);
+        let above = |x| y > top && (y - 1 > slice.1 || y - 1 == slice.1 && x >= slice.0);
+        let up = above(x);
+        let around = Around {
+            left,
+            above: up,
+            above_left: x > columns.0 && above(x - 1),
+            above_right: x + 1 < columns.1 && above(x + 1),
+        };
+        if let Some(motion) = &mut self.motion {
+            motion.enter(x as usize, y as usize, around);
+        }
         self.upper = match up {
             true => self.edges[(address - self.info.width) as usize].load(Ordering::Relaxed),
             false => 0,
@@ -1581,16 +1621,15 @@ impl<const CHECK: bool> Parser<CHECK> {
         let log2_size = self.info.ctb_log2;
         self.quadtree(x << log2_size, y << log2_size, log2_size);
         if !CHECK && self.failure.is_none() {
-            let above = |x| y > top && (y - 1 > slice.1 || y - 1 == slice.1 && x >= slice.0);
-            let around = Around {
-                left,
-                above: up,
-                above_left: x > columns.0 && above(x - 1),
-                above_right: x + 1 < columns.1 && above(x + 1),
-            };
             let units = &self.symbols.transforms[block.first_transform as usize..];
+            let predictions = &self.symbols.predictions[block.first_prediction as usize..];
+            let plan = &mut self.symbols.plan;
             self.planner
-                .tree_block(units, around, self.shape, &mut self.symbols.plan);
+                .tree_block(units, predictions, around, self.shape, plan);
+            if let Some(motion) = &self.motion {
+                let field = self.field.as_ref().map(|own| &*own.field);
+                motion.leave(self.info.inter.as_deref(), field);
+            }
         }
         self.edges[address as usize].store(self.upper, Ordering::Relaxed);
     }
@@ -1620,7 +1659,8 @@ impl<const CHECK: bool> Parser<CHECK> {
     }
 
     /// The columns of the row above that must be done before the next block: the one above it,
-    /// and for the first block the one after that too, whose contexts it starts from.
+    /// and the one after that too for its motion, or for the first block, which starts from its
+    /// contexts.
     fn needed(&self) -> u32 {
         let Place {
             x,
@@ -1629,10 +1669,11 @@ impl<const CHECK: bool> Parser<CHECK> {
             slice,
             ..
         } = self.place;
+        let ahead = u32::from(self.motion.is_some());
         if self.synchronized() {
             x + 2
-        } else if y - 1 > slice.1 || x >= slice.0 {
-            (x + 1).min(columns.1)
+        } else if y - 1 > slice.1 || x + ahead >= slice.0 {
+            (x + ahead + 1).min(columns.1)
         } else {
             0
         }
@@ -1686,7 +1727,7 @@ impl<const CHECK: bool> Parser<CHECK> {
                     self.above_done = state.done;
                     if need > state.done {
                         if !state.over {
-                            return Step::Wait(need);
+                            return Step::Wait(Wait::Row(above.clone(), need));
                         }
                         drop(state);
                         self.fail(Failure::Row);
@@ -1694,6 +1735,18 @@ impl<const CHECK: bool> Parser<CHECK> {
                     }
                     if self.synchronized() {
                         self.states = state.contexts;
+                    }
+                }
+            }
+            let address = (self.place.y * self.info.width + self.place.x) as usize;
+            let inter = self.info.inter.as_ref();
+            if let Some((field, ..)) = inter.and_then(|inter| inter.collocated.as_ref()) {
+                match field.progress(address) {
+                    Progress::Done => {}
+                    Progress::Pending => return Step::Wait(Wait::Field(field.clone(), address)),
+                    Progress::Failed => {
+                        self.fail(Failure::Reference);
+                        return Step::Done(true);
                     }
                 }
             }
@@ -1708,6 +1761,9 @@ impl<const CHECK: bool> Parser<CHECK> {
             self.tree_block();
             if self.failure.is_some() {
                 return Step::Done(true);
+            }
+            if let Some(own) = &self.field {
+                own.field.complete(address, shared);
             }
             if let Some(OwnRow(row)) = &self.own {
                 let done = self.place.x + 1;
@@ -1753,6 +1809,9 @@ impl<const CHECK: bool> Parser<CHECK> {
             out.bins = self.arithmetic.bins;
         }
         let Some(failure) = self.failure else {
+            if let Some(own) = &mut self.field {
+                own.whole = whole;
+            }
             return Ok(whole);
         };
         let reason = match failure {
@@ -1761,6 +1820,7 @@ impl<const CHECK: bool> Parser<CHECK> {
             Failure::End => "it does not end at the last bit of the substream",
             Failure::Bits => "an invalid code, or the data ran out",
             Failure::Row => "the row above it failed",
+            Failure::Reference => "the picture that it takes motion from failed",
         };
         let Place { x, y, .. } = self.place;
         Err(PixelForgeError::InvalidInput(format!(
@@ -1781,6 +1841,10 @@ pub(super) struct Setup {
     pub own: Option<Arc<Row>>,
     pub above: Option<Arc<Row>>,
     pub edges: Arc<[AtomicU32]>,
+    /// To derive the motion of a picture with P or B slices.
+    pub lines: Option<Arc<Lines>>,
+    /// Of a picture that later ones can take motion from.
+    pub field: Option<Arc<Field>>,
 }
 
 /// A substream as a task of the parse pool.
@@ -1821,19 +1885,20 @@ impl Job for Substream {
                 cancelled,
                 ..
             } = &mut task;
-            let above = parser!(job, parser => {
+            let wait = parser!(job, parser => {
                 match parser.step(payload, symbols, cancelled, shared) {
                     Step::Done(whole) => {
                         let result = parser.result(whole, symbols);
                         return task.finish(shared, result);
                     }
-                    Step::Wait(need) => (need, parser.above.clone()),
+                    Step::Wait(wait) => wait,
                 }
             });
-            let (need, Some(above)) = above else {
-                unreachable!("only a row above is waited for");
+            let again = match wait {
+                Wait::Row(above, need) => above.wait(need, task),
+                Wait::Field(field, address) => field.wait(address, task),
             };
-            match above.wait(need, task) {
+            match again {
                 Some(again) => task = again,
                 None => return,
             }
