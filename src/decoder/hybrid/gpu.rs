@@ -238,6 +238,9 @@ pub struct Slot {
     /// The uploads have a queue of their own, so that they run beside the submission before.
     uploads: Commands,
     commands: Commands,
+    /// Uploads may still run that could not be waited for: the slot can neither be used again
+    /// nor dropped.
+    pub stuck: bool,
     own: Vec<Own>,
     passes: Arc<Passes>,
 }
@@ -353,6 +356,7 @@ impl Slot {
         Ok(Self {
             uploads: Commands::new(ctx, ctx.transfer_queue_family(), ctx.transfer_queue())?,
             commands: Commands::new(ctx, ctx.compute_queue_family(), ctx.compute_queue())?,
+            stuck: false,
             own: Vec::new(),
             passes,
         })
@@ -405,11 +409,16 @@ impl Slot {
         let own = &mut self.own[index];
         let uploads: Vec<_> = uploads.into_iter().collect();
         let staged = uploads.iter().flat_map(|(_, parts)| parts);
-        // Sizes vary from picture to picture, and to allocate takes longer than to upload.
-        let staged = staged.map(|p| p.len()).sum::<usize>().next_power_of_two();
+        // Sizes vary from picture to picture, and to allocate takes longer than to upload. No
+        // device's limit is below the 256 MiB up to which there is room to grow.
+        let room = |words: usize| match words {
+            0..=0x400_0000 => words.next_power_of_two(),
+            _ => words,
+        };
+        let staged = room(staged.map(|p| p.len()).sum());
         let upload = Upload::reserve(&mut own.upload, ctx, staged)?;
         for (buffer, words) in own.buffers.iter_mut().zip(words) {
-            Buffer::reserve(buffer, ctx, words.next_power_of_two())?;
+            Buffer::reserve(buffer, ctx, room(words))?;
         }
         own.words = words;
         let mut end = 0;
@@ -502,7 +511,7 @@ impl Slot {
         let ready = self.commands.submit(Some(copied));
         if ready.is_err() {
             // The slot is used again.
-            self.uploads.wait()?;
+            self.stuck = self.uploads.wait().is_err();
         }
         ready
     }

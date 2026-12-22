@@ -225,7 +225,10 @@ impl<C: Codec> HybridDecoder<C> {
                 Ok(())
             }
             Err(error) => {
-                self.gpu.idle.push(slot);
+                match slot.stuck {
+                    true => std::mem::forget(slot),
+                    false => self.gpu.idle.push(slot),
+                }
                 Err(error)
             }
         }
