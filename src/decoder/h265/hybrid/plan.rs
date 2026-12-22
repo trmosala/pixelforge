@@ -271,7 +271,7 @@ impl Planner {
 ///
 /// The edges within a PCM block larger than the largest transform are left out. By 7.4.9.8 its
 /// split_transform_flag is inferred to be 1, which makes them transform edges to filter (8.7.2.2),
-/// but FFmpeg, whose samples these have to be, does not filter them.
+/// but neither FFmpeg, whose samples these have to be, nor NVIDIA's decoder filters them.
 fn filters(units: &[Transform], shape: Shape, out: &mut Plan) {
     let start = out.filters.len();
     out.filters.resize(start + filter_words(shape.ctb_log2), 0);

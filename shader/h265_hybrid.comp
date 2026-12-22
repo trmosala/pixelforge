@@ -549,6 +549,7 @@ void chroma(uint c, uvec2 at) {
     int over = int(pc.depth[0]) - 8;
     uint cellP = cellAt(uvec2(ivec2(luma) - ACROSS)), cellQ = cellAt(luma);
     int qp = ((int(cellP & 127) + int(cellQ & 127) - 12 * over + 1) >> 1) + pc.chromaOffset[c - 1];
+    // For 4:2:0 FFmpeg stops at 57 first, which neither 8.7.2.5.5 nor NVIDIA's decoder does.
     if (pc.chroma != 1) qp = min(qp, 51);
     else if (qp >= 30) qp = qp < 43 ? CHROMA_QP[qp - 30] : qp - 6;
     int offset = int((records[record + FILTER] >> 20) & 15) - 6;
