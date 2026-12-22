@@ -219,7 +219,8 @@ pub(crate) fn parse_slice_header_reader<'a>(
 fn parse_long_term_refs(r: &mut Reader, h: &mut SliceHeader, sps: &Sps) -> Result<()> {
     let num_sps_entries = sps.num_long_term_ref_pics_sps();
     if num_sps_entries > 0 {
-        h.num_long_term_sps = r.ue_max(num_sps_entries as u32, "num_long_term_sps")? as u8;
+        let most = num_sps_entries.min(MAX_ST_REFS) as u32;
+        h.num_long_term_sps = r.ue_max(most, "num_long_term_sps")? as u8;
     }
     h.num_long_term_pics = r.ue_max(
         MAX_ST_REFS as u32 - h.num_long_term_sps as u32,

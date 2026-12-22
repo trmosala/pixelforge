@@ -589,7 +589,8 @@ fn sequence_info(sps: &Sps, pps: &Pps) -> Result<SliceInfo> {
     if sps.chroma_format_idc == 3 {
         return Err(unsupported("4:4:4"));
     }
-    // What may be set changes the reconstruction and not the syntax, or is parsed.
+    // What may be set changes the reconstruction and not the syntax, or is parsed. Table A.1 has
+    // no intra_smoothing_disabled_flag in 4:2:2, but the JCT-VC's Main_422_10_A and B set it.
     let sps_tools = SpsRangeExtension {
         intra_smoothing_disabled_flag: false,
         high_precision_offsets_enabled_flag: false,
@@ -632,7 +633,7 @@ fn sequence_info(sps: &Sps, pps: &Pps) -> Result<SliceInfo> {
         ];
         let bit_depth = minus1.map(|d| u32::from(d) + 1);
         let deeper = |c: usize| bit_depth[c] > 8 + u32::from(depths[c]);
-        if max > ctb_log2.min(5) || deeper(0) || deeper(1) {
+        if max > ctb_log2.min(5) || deeper(0) || (sps.chroma_format_idc != 0 && deeper(1)) {
             return Err(invalid("PCM blocks that no picture can have"));
         }
         pcm = Some(Pcm {

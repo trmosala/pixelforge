@@ -200,6 +200,25 @@ fn long_term_slice_syntax() {
     assert!(h.slice_temporal_mvp_enabled_flag);
 }
 
+/// An SPS can list 32 long-term pictures, and a slice can refer to 16.
+#[test]
+fn a_slice_with_too_many_long_term_pictures_is_refused() {
+    let mut sps = base_sps();
+    sps.long_term_ref_pics_present_flag = true;
+    sps.long_term_ref_pics.lt_ref_pic_poc_lsb_sps = vec![0; 32];
+    let mut w = BitWriter::default();
+    slice_prefix(&mut w, 15);
+    w.ue(1).ue(0).ue(0).flag(true); // S0 = {-1}
+    w.ue(17); // num_long_term_sps
+    let data = nal_bytes(NalType::TrailR, &w.finish());
+    let nal = NalUnit {
+        header: parse_nal_header(&data).unwrap(),
+        data: &data,
+    };
+    let error = parse_slice_header(&nal, &sps, &Pps::default()).unwrap_err();
+    assert!(error.to_string().contains("num_long_term_sps"), "{error}");
+}
+
 /// Long zero runs inside the short-term set force emulation prevention
 /// bytes; the bit count must not include them.
 #[test]
