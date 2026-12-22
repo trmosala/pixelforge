@@ -11,6 +11,9 @@
 //! 4:0:0, 4:2:0 and 4:2:2. 4:4:4, the coding tools of the Range Extensions that the 4:2:2
 //! profiles of A.3.5 do not have, and later extensions are refused.
 //!
+//! Samples are those of the specification. FFmpeg's differ from it in a few combinations of slice
+//! and filter syntax that no stream at hand has; the code names the places where that was found.
+//!
 //! The module is public for this crate's own tests and tools. Its names and the layout of the
 //! symbols change with the decoder built on them.
 
