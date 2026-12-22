@@ -246,3 +246,19 @@ fn fields_and_a_missing_parameter_set_are_refused_at_submission() {
         Err(PixelForgeError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn a_sequence_changes_only_at_an_idr_picture() {
+    let a = access_units(stream("h264_hybrid/high422_10_cabac"));
+    let b = access_units(stream("h264_hybrid/high444_10_cabac"));
+    // The 4:4:4 stream's parameter sets with its second picture, after the 4:2:2 IDR picture.
+    let idr = b[0]
+        .windows(4)
+        .position(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 5)
+        .expect("an IDR slice");
+    let unit = [&b[0][..idr], b[1]].concat();
+    let mut decoder = decoder(false);
+    decoder.submit(a[0]).unwrap();
+    let error = decoder.submit(&unit).unwrap_err();
+    assert!(error.to_string().contains("without an IDR"), "{error}");
+}

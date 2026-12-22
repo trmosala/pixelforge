@@ -265,7 +265,8 @@ impl EntropyDecoder {
             region: place.slot,
             regions: self.dpb.regions,
             order: (0, 0),
-            reorder: sps.reorder_depth().0,
+            // No more than a DPB holds (C.4.5.3), whatever the VUI says.
+            reorder: sps.reorder_depth().0.min(MAX_DPB_SLOTS - 1),
         };
         let order = self.dpb.end(place, sps, field.clone());
         let picture = Picture { order, ..picture };
@@ -500,6 +501,8 @@ struct Dpb {
     epoch: u64,
     /// PrevRefFrameNum, None before the first IDR picture.
     previous: Option<u32>,
+    /// The sequence parameter set of the last IDR picture, which only another may change.
+    sps: Option<Sps>,
 }
 
 impl Default for Dpb {
@@ -511,6 +514,7 @@ impl Default for Dpb {
             next_id: 0,
             epoch: 0,
             previous: None,
+            sps: None,
         }
     }
 }
@@ -530,6 +534,9 @@ impl Dpb {
     fn begin(&mut self, first: &Header, sps: &Sps, intra: bool) -> Result<Place> {
         let header = &first.header;
         if first.nal_type == NalType::IdrSlice {
+            if usize::from(sps.max_num_ref_frames) >= MAX_DPB_SLOTS {
+                return Err(invalid("H.264 sequence: more than 16 reference frames"));
+            }
             let regions = usize::from(sps.max_num_ref_frames.max(1)) + 1;
             if regions != self.regions {
                 *self = Self {
@@ -544,6 +551,12 @@ impl Dpb {
             let previous = self.previous.ok_or_else(|| {
                 unsupported("a stream or a reset that goes on without an IDR picture")
             })?;
+            // The reference regions are laid out for the IDR picture's sequence.
+            if self.sps.as_ref() != Some(sps) {
+                return Err(invalid(
+                    "H.264 picture: the sequence parameter set changes without an IDR picture",
+                ));
+            }
             if header.frame_num != previous
                 && header.frame_num != (previous + 1) % sps.max_frame_num()
             {
@@ -556,7 +569,16 @@ impl Dpb {
         let slot = self.dpb.try_allocate_slot().ok_or_else(|| {
             invalid("H.264 picture: more reference pictures than max_num_ref_frames")
         })?;
-        let poc = state.coded_poc + first.inter.bottom_delta.min(0);
+        let mmco5 = state.marking.ops.contains(&Mmco::ForgetAll) && first.ref_idc != 0;
+        if mmco5 && sps.pic_order_cnt_type == 0 {
+            self.dpb.rebase_top_field(first.inter.bottom_delta);
+        }
+        if first.nal_type == NalType::IdrSlice {
+            self.sps = Some(sps.clone());
+        }
+        let poc = state
+            .coded_poc
+            .saturating_add(first.inter.bottom_delta.min(0));
         Ok(Place {
             slot,
             state,
@@ -678,6 +700,11 @@ fn modify(
     for (index, &(idc, value)) in modifications.iter().enumerate() {
         let wanted = match idc {
             0 | 1 => {
+                if value >= max as u32 {
+                    return Err(invalid(
+                        "H.264 slice header: abs_diff_pic_num_minus1 is out of range",
+                    ));
+                }
                 let difference = value as i32 + 1;
                 let mut no_wrap = match idc {
                     0 => predicted - difference,

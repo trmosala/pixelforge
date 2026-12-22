@@ -117,6 +117,12 @@ impl DecodeDpb {
         &self.refs
     }
 
+    /// After an MMCO 5 frame whose bottom field comes first, prevPicOrderCntLsb is its
+    /// rebased TopFieldOrderCnt, `-bottom_delta`, not 0 (8.2.1.1): the caller knows the delta.
+    pub(crate) fn rebase_top_field(&mut self, bottom_delta: i32) {
+        self.prev_poc_lsb = bottom_delta.saturating_neg().max(0);
+    }
+
     /// Compute the POC and reference state for the picture about to be decoded.
     ///
     /// Implements the frame-picture subset of clause 8.2.1. Must be called

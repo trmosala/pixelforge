@@ -185,11 +185,11 @@ impl Motion {
             .iter()
             .map(|pic0| {
                 let (pic0, pic1) = (pic0.as_ref()?, after.as_ref()?);
-                let td = (pic1.poc - pic0.poc).clamp(-128, 127);
+                let td = pic1.poc.saturating_sub(pic0.poc).clamp(-128, 127);
                 if pic0.long_term || td == 0 {
                     return None;
                 }
-                Some(distance_scale(inter.poc - pic0.poc, td))
+                Some(distance_scale(inter.poc.saturating_sub(pic0.poc), td))
             })
             .collect();
         let mut motion = Self {
@@ -325,11 +325,11 @@ impl Motion {
         let (Ok(pic0), Ok(pic1)) = (self.reference(0, r0), self.reference(1, r1)) else {
             return (32, 32);
         };
-        let td = (pic1.poc - pic0.poc).clamp(-128, 127);
+        let td = pic1.poc.saturating_sub(pic0.poc).clamp(-128, 127);
         if pic0.long_term || pic1.long_term || td == 0 {
             return (32, 32);
         }
-        let scale = distance_scale(self.inter.poc - pic0.poc, td) >> 2;
+        let scale = distance_scale(self.inter.poc.saturating_sub(pic0.poc), td) >> 2;
         match scale {
             -64..=128 => (64 - scale, scale),
             _ => (32, 32),
