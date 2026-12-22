@@ -42,6 +42,22 @@ impl Consumer {
         format: vk::Format,
         staging: bool,
     ) -> Result<Self> {
+        let chroma = vk::Extent2D {
+            width: width.div_ceil(2),
+            height,
+        };
+        Self::with_chroma(ctx, width, height, chroma, format, staging)
+    }
+
+    /// As [`new`](Self::new), with chroma planes of the given size.
+    pub fn with_chroma(
+        ctx: &VideoContext,
+        width: u32,
+        height: u32,
+        chroma: vk::Extent2D,
+        format: vk::Format,
+        staging: bool,
+    ) -> Result<Self> {
         let d = ctx.device();
         let allocate = |requirements: vk::MemoryRequirements, flags| -> Result<vk::DeviceMemory> {
             let index = ctx
@@ -66,10 +82,11 @@ impl Consumer {
             )?[0];
             let mut images = Vec::new();
             let mut bytes = 0;
-            for plane_width in [width, width.div_ceil(2), width.div_ceil(2)] {
+            let luma = vk::Extent2D { width, height };
+            for plane in [luma, chroma, chroma] {
                 let extent = vk::Extent3D {
-                    width: plane_width,
-                    height,
+                    width: plane.width,
+                    height: plane.height,
                     depth: 1,
                 };
                 let image = d.create_image(
@@ -89,7 +106,7 @@ impl Consumer {
                 )?;
                 d.bind_image_memory(image, memory, 0)?;
                 images.push((image, memory, extent));
-                bytes += u64::from(plane_width) * u64::from(height) * 2;
+                bytes += u64::from(plane.width) * u64::from(plane.height) * 2;
             }
             let staging = if staging {
                 let buffer = d.create_buffer(

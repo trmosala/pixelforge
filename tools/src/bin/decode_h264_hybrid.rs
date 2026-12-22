@@ -4,12 +4,13 @@
 //! after another: bytes at 8 bits, else 16-bit little-endian codes, as FFmpeg's rawvideo.
 //!
 //! `decode_h264_hybrid --bench hybrid IN_FLIGHT clip.264` times the decode with 16 parse
-//! threads and prints one JSON line. It takes 4:2:2 clips. The clip is in memory and one
-//! picture has been decoded before the clock starts. A picture ends when its three planes
-//! are in consumer textures, copied on the GPU, and a frame time is the interval between
-//! two such ends. A decode time is from a picture's `decode` until `try_next_frame` returns
-//! it, which with several in flight can be some time after its last pass. With one picture
-//! in flight, a latency is from `decode` to the end of the copy.
+//! threads and prints one JSON line. The clip is in memory and its first picture has been
+//! decoded before the clock starts. A picture ends when its three planes are in consumer
+//! textures, copied on the GPU, and a frame time is the interval between two such ends. A
+//! decode time is from a picture's `decode` until `try_next_frame` returns it, which with
+//! several in flight can be some time after its last pass and, with reordering, after later
+//! pictures' decodes. With one picture in flight each picture is flushed out alone, and a
+//! key latency is from an IDR picture's `decode` to the end of its copy.
 
 #[path = "../consumer.rs"]
 #[allow(dead_code)]
@@ -63,8 +64,7 @@ fn write(context: VideoContext, units: &[&[u8]]) -> Result<()> {
             Some(unit) => decoder.decode(unit, index as u64)?,
             None => decoder.flush()?,
         }
-        while let Some((mut frame, token)) = decoder.try_next_frame()? {
-            assert_eq!(token, pictures);
+        while let Some((mut frame, _)) = decoder.try_next_frame()? {
             pictures += 1;
             let deep = frame.bit_depth() > 8;
             for plane in decoder.download(&mut frame)? {
@@ -91,11 +91,13 @@ fn time(context: VideoContext, units: &[&[u8]], in_flight: NonZeroUsize) -> Resu
     };
     let sizes = [y.extent(), cb.extent(), cb.extent()];
     let [extent, chroma, _] = sizes;
-    if (chroma.width, chroma.height) != (extent.width.div_ceil(2), extent.height) {
-        return Err("--bench takes 4:2:2 clips".into());
-    }
+    let chroma = vk::Extent2D {
+        width: chroma.width,
+        height: chroma.height,
+    };
     let format = vk::Format::R32_UINT;
-    let consumer = Consumer::new(&context, extent.width, extent.height, format, false)?;
+    let consumer =
+        Consumer::with_chroma(&context, extent.width, extent.height, chroma, format, false)?;
     consumer.copy(&first)?;
     drop(first);
 
@@ -113,7 +115,6 @@ fn time(context: VideoContext, units: &[&[u8]], in_flight: NonZeroUsize) -> Resu
             decoder.flush()?;
         }
         while let Some((frame, token)) = decoder.try_next_frame()? {
-            assert_eq!(token, frame_ms.len() as u64);
             let received = Instant::now();
             if !frame.planes().iter().map(|p| p.extent()).eq(sizes) {
                 return Err("the picture size changes".into());
@@ -124,8 +125,11 @@ fn time(context: VideoContext, units: &[&[u8]], in_flight: NonZeroUsize) -> Resu
             frame_ms.push(ms(previous, end));
             let submitted = submitted[token as usize];
             decode_ms.push(ms(submitted, received));
-            // Every picture so far is an intra one.
-            if in_flight.get() == 1 {
+            let idr = |unit: &[u8]| {
+                unit.windows(4)
+                    .any(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 5)
+            };
+            if in_flight.get() == 1 && idr(units[token as usize]) {
                 key_ms.push(ms(submitted, end));
             }
             previous = end;

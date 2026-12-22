@@ -6,18 +6,22 @@
 //! (`strand-h264-entropy-spike`, `shader/h264_entropy.comp`) does, so that the two can be
 //! compared. It costs time and is off when decoding.
 
+use super::motion::{Motion, Publish, Shape, SliceField, SliceInter, Syntax};
 use super::tables::{self, CATEGORIES, CODES, STATES};
 use crate::{
     decoder::annexb,
     error::{PixelForgeError, Result},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// What a macroblock is, as the reconstruction passes tell them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum MacroblockKind {
-    /// Predicted from other pictures. Its motion is parsed and not kept.
+    /// Predicted from other pictures, by the motion of [`SliceSymbols::motion`].
     #[default]
     Inter,
     Intra4x4,
@@ -69,6 +73,11 @@ pub struct SliceSymbols {
     /// In raster order from `first_macroblock`.
     pub macroblocks: Vec<Macroblock>,
     pub coefficients: Vec<u32>,
+    /// In a picture with P or B slices: three words for each 4x4 block of each macroblock,
+    /// as the GPU reads them (see `motion.rs`). Empty otherwise.
+    pub motion: Vec<u32>,
+    /// The slice's table of weights for the motion's prediction, eight words an entry.
+    pub weights: Vec<u32>,
     /// Bins decoded (CABAC) or bits read (CAVLC), and the hash. Zero without `CHECK`.
     pub symbols: u64,
     pub checksum: u32,
@@ -108,6 +117,8 @@ pub(super) struct SliceInfo {
     /// The first bit of slice_data( ) in the RBSP, cabac_alignment_one_bits passed.
     pub start_bit: usize,
     pub filter: super::Filter,
+    /// The references and weights of a picture with P or B slices, I slices included.
+    pub inter: Option<Arc<SliceInter>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +128,7 @@ enum Failure {
     Short,
     Range,
     End,
+    Reference,
 }
 
 // What a later macroblock asks of a neighbour. Bits 8 to 11 hold CodedBlockPatternLuma, 12
@@ -284,20 +296,25 @@ struct Parser<'a, const CHECK: bool> {
     mvd: [[u8; 16]; 4],
     has_mvd: bool,
     modes: [u8; 16],
+    syntax: Syntax,
+    motion: Option<Motion>,
 
     macroblocks: Vec<Macroblock>,
     coefficients: Vec<u32>,
+    words: Vec<u32>,
 }
 
 /// Parse the slice whose NAL unit payload is `payload`, emulation prevention included.
 /// `rbsp` and the lists of `out` are scratch and output that keep their memory between
-/// calls. `Ok(false)` says `cancelled` was seen, once a macroblock row.
+/// calls. `Ok(false)` says `cancelled` was seen, once a macroblock row. The slice's motion
+/// goes to `publish` when it is parsed whole.
 pub(super) fn parse<const CHECK: bool>(
     info: &SliceInfo,
     payload: &[u8],
     rbsp: &mut Vec<u8>,
     out: &mut SliceSymbols,
     cancelled: &AtomicBool,
+    publish: Option<Publish>,
 ) -> Result<bool> {
     annexb::unescape(payload, rbsp);
     // rbsp_stop_one_bit is the last one bit. Zero bytes after it are cabac_zero_words or
@@ -312,6 +329,17 @@ pub(super) fn parse<const CHECK: bool>(
     out.first_macroblock = info.first as u32;
     out.macroblocks.clear();
     out.coefficients.clear();
+    out.motion.clear();
+    let motion = info.inter.clone().map(|inter| {
+        let depth = info.bit_depth;
+        Motion::new(
+            inter,
+            info.first,
+            info.width,
+            info.direct_8x8_inference,
+            depth,
+        )
+    });
     let [luma_range, chroma_range] = info.bit_depth.map(|depth| 6 * (depth as i32 - 8));
     let chroma_qp = |qp| {
         info.chroma_qp_offset
@@ -343,8 +371,11 @@ pub(super) fn parse<const CHECK: bool>(
         mvd: [[0; 16]; 4],
         has_mvd: false,
         modes: [2; 16],
+        syntax: Syntax::default(),
+        motion,
         macroblocks: std::mem::take(&mut out.macroblocks),
         coefficients: std::mem::take(&mut out.coefficients),
+        words: std::mem::take(&mut out.motion),
     };
     let finished = match info.cabac {
         true => parser.slice_cabac(cancelled),
@@ -362,6 +393,23 @@ pub(super) fn parse<const CHECK: bool>(
     out.checksum = parser.checksum;
     out.macroblocks = parser.macroblocks;
     out.coefficients = parser.coefficients;
+    out.motion = parser.words;
+    out.weights.clear();
+    if let Some(motion) = &parser.motion {
+        out.weights.extend_from_slice(&motion.weights);
+    }
+    if finished
+        && failure.is_none()
+        && let Some(publish) = publish
+    {
+        publish.done(match parser.motion {
+            Some(motion) => motion.into_field(),
+            None => SliceField {
+                blocks: Vec::new(),
+                ids: Default::default(),
+            },
+        });
+    }
     failure.map_or(Ok(finished), Err)
 }
 
@@ -372,6 +420,7 @@ fn invalid(info: &SliceInfo, address: usize, failure: Failure) -> PixelForgeErro
         Failure::Short => "it ends before the next slice or the end of the picture",
         Failure::Range => "a value out of range",
         Failure::End => "it does not end at the last bit of the slice",
+        Failure::Reference => "a reference picture it predicts from is missing",
     };
     PixelForgeError::InvalidInput(format!(
         "H.264 slice data: the slice at macroblock {}: {reason}, at macroblock {address}",
@@ -587,6 +636,8 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
         self.references = 0;
         self.coded = [0; 3];
         self.has_mvd = false;
+        self.syntax.shape = Shape::Intra;
+        self.syntax.refs = [[0; 4]; 2];
     }
 
     /// Store the record, and keep the right column for the next macroblock and the bottom
@@ -627,6 +678,14 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             }
         }
         self.macroblocks.push(self.record);
+        if let Some(motion) = &mut self.motion
+            && self.failure.is_none()
+            && motion
+                .macroblock(self.address, &self.syntax, &mut self.words)
+                .is_err()
+        {
+            self.fail(Failure::Reference);
+        }
 
         let (mut left_references, mut below_references) = (0, 0);
         for l in 0..2 {
@@ -676,8 +735,10 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
     fn skip_macroblock(&mut self) {
         self.begin_macroblock();
         self.flags = SKIP;
+        self.syntax.shape = Shape::Skip;
         if self.info.kind == Kind::B {
             self.flags |= DIRECT;
+            self.syntax.shape = Shape::Direct;
         }
         self.mix(0x5c1b);
         self.counts = [[0; 16]; 3];
@@ -1127,6 +1188,9 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
                 if code.div_ceil(2) + (code & 1) > 1 << 15 {
                     self.fail(Failure::Range);
                 }
+                let magnitude = code.div_ceil(2) as i32;
+                let value = if code & 1 != 0 { magnitude } else { -magnitude };
+                self.keep_difference(l, axis, [x, y, w, h], value);
                 continue;
             }
             // Table 9-39, ctxIdxOffset 40 and 47; UEG3 with uCoff 9 and a sign.
@@ -1163,9 +1227,26 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
                 if value >= (1 << 15) + sign {
                     self.fail(Failure::Range);
                 }
+                let signed = if sign != 0 {
+                    -(value as i32)
+                } else {
+                    value as i32
+                };
+                self.keep_difference(l, axis, [x, y, w, h], signed);
+            } else {
+                self.keep_difference(l, axis, [x, y, w, h], 0);
             }
             for row in self.mvd[i].chunks_mut(4).skip(y).take(h) {
                 row[x..x + w].fill(value.min(33) as u8);
+            }
+        }
+    }
+
+    /// One component of mvd_lX over the partition's blocks.
+    fn keep_difference(&mut self, l: usize, axis: usize, [x, y, w, h]: [usize; 4], value: i32) {
+        for by in y..y + h {
+            for block in &mut self.syntax.mvd[l][x + 4 * by..x + w + 4 * by] {
+                block[axis] = value as i16;
             }
         }
     }
@@ -1186,7 +1267,16 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
                 continue;
             }
             for (p, prediction) in predictions.iter().enumerate() {
-                if prediction >> l & 1 != 0 && self.reference(l, p * step) > 0 {
+                if prediction >> l & 1 == 0 {
+                    continue;
+                }
+                let r = self.reference(l, p * step);
+                for q in 0..4 {
+                    if (covers << (p * step)) >> q & 1 != 0 {
+                        self.syntax.refs[l][q] = r as i8;
+                    }
+                }
+                if r > 0 {
                     self.references |= covers << (p * step + 4 * l);
                 }
             }
@@ -1231,13 +1321,20 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
                 _ => part.1 == 0,
             };
         }
+        self.syntax.shape = Shape::Quarters;
+        self.syntax.sub = parts.map(|(p, s)| (p as u8, s as u8));
         let lists = 1 + usize::from(b);
         for l in 0..lists {
             if self.info.reference_count[l] < 2 || (l == 0 && reference_0) {
                 continue;
             }
             for (q, (prediction, _)) in parts.iter().enumerate() {
-                if prediction >> l & 1 != 0 && self.reference(l, q) > 0 {
+                if prediction >> l & 1 == 0 {
+                    continue;
+                }
+                let r = self.reference(l, q);
+                self.syntax.refs[l][q] = r as i8;
+                if r > 0 {
                     self.references |= 1 << (4 * l + q);
                 }
             }
@@ -1481,22 +1578,42 @@ impl<const CHECK: bool> Parser<'_, CHECK> {
             self.has_mvd = self.info.cabac;
             self.mvd = [[0; 16]; 4];
             match (self.info.kind, kind) {
-                (Kind::P, 0) => self.predict(&[1], [4, 4]),
-                (Kind::P, 1) => self.predict(&[1, 1], [4, 2]),
-                (Kind::P, 2) => self.predict(&[1, 1], [2, 4]),
+                (Kind::P, 0) => {
+                    self.syntax.shape = Shape::Whole(1);
+                    self.predict(&[1], [4, 4]);
+                }
+                (Kind::P, 1) => {
+                    self.syntax.shape = Shape::Wide(1, 1);
+                    self.predict(&[1, 1], [4, 2]);
+                }
+                (Kind::P, 2) => {
+                    self.syntax.shape = Shape::Tall(1, 1);
+                    self.predict(&[1, 1], [2, 4]);
+                }
                 (Kind::P, 3 | 4) => whole = self.sub_predict(kind == 4),
                 (Kind::B, 0) => {
                     self.flags = DIRECT;
+                    self.syntax.shape = Shape::Direct;
                     whole = self.info.direct_8x8_inference;
                 }
-                (Kind::B, 1..=3) => self.predict(&[kind], [4, 4]),
+                (Kind::B, 1..=3) => {
+                    self.syntax.shape = Shape::Whole(kind as u8);
+                    self.predict(&[kind], [4, 4]);
+                }
                 (Kind::B, 4..=21) => {
                     // Table 7-14: the types pair the predictions L0, L1 and Bi of two
                     // partitions, 16x8 for an even type and 8x16 for an odd one.
                     const FIRST: [u32; 9] = [1, 2, 1, 2, 1, 2, 3, 3, 3];
                     const SECOND: [u32; 9] = [1, 2, 2, 1, 3, 3, 1, 2, 3];
                     let pair = (kind as usize - 4) / 2;
-                    let size = if kind & 1 == 0 { [4, 2] } else { [2, 4] };
+                    let (first, second) = (FIRST[pair] as u8, SECOND[pair] as u8);
+                    let size = if kind & 1 == 0 {
+                        self.syntax.shape = Shape::Wide(first, second);
+                        [4, 2]
+                    } else {
+                        self.syntax.shape = Shape::Tall(first, second);
+                        [2, 4]
+                    };
                     self.predict(&[FIRST[pair], SECOND[pair]], size);
                 }
                 (Kind::B, 22) => whole = self.sub_predict(false),
@@ -1674,7 +1791,7 @@ mod tests {
         }
         let mut out = SliceSymbols::default();
         let cancelled = AtomicBool::new(cancelled);
-        parse::<true>(info, &payload, &mut Vec::new(), &mut out, &cancelled)
+        parse::<true>(info, &payload, &mut Vec::new(), &mut out, &cancelled, None)
     }
     fn info(kind: Kind, chroma: usize, depth: u32, macroblocks: usize) -> SliceInfo {
         SliceInfo {
@@ -1695,6 +1812,7 @@ mod tests {
             context_variant: 0,
             start_bit: 0,
             filter: Default::default(),
+            inter: None,
         }
     }
     fn ue(value: u32) -> String {

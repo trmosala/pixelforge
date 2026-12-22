@@ -1,11 +1,14 @@
 //! The CPU half of a hybrid H.264 decoder, for the profiles no Vulkan Video device takes:
 //! High 10, High 4:2:2 and High 4:4:4 Predictive. The CPU decodes the entropy (CABAC and
 //! CAVLC) and the GPU reconstructs the picture from the symbols it writes.
-//! [`HybridDecoder`] is the whole of it, for intra pictures so far.
+//! [`HybridDecoder`] is the whole of it.
 //!
-//! [`EntropyDecoder`] reads parameter sets and slice headers on the caller's thread and
-//! parses slices on a pool of its own, one task a slice, so the slices of one picture and
-//! whole pictures are parsed side by side. Pictures come back in the order they went in.
+//! [`EntropyDecoder`] reads parameter sets and slice headers on the caller's thread, keeps
+//! the reference pictures and builds each slice's reference lists there, and parses slices
+//! on a pool of its own, one task a slice, so the slices of one picture and whole pictures
+//! are parsed side by side. A slice's motion is derived as it is parsed; one that predicts
+//! directly waits for the motion of the picture it takes it from. Pictures come back in the
+//! order they went in.
 //!
 //! Frame macroblocks only, in I, P and B slices. Fields, macroblock adaptive frames,
 //! separate colour planes, slice groups, data partitioning, redundant pictures and SP and
@@ -16,6 +19,7 @@
 
 mod decoder;
 mod gpu;
+mod motion;
 mod pool;
 mod slice;
 mod spec_tables;
@@ -24,13 +28,16 @@ mod tables;
 pub use decoder::{HybridDecoder, HybridFrame};
 pub use slice::{LEVEL_SHIFT, Macroblock, MacroblockKind, SliceSymbols};
 
-use super::parser::{self, NalType, NalUnit, Pps, SliceType, Sps};
+use super::dpb::{DecodeDpb, MAX_DPB_SLOTS, PictureState};
+use super::parser::{self, InterHeader, Mmco, NalType, NalUnit, Pps, SliceHeader, SliceType, Sps};
 use crate::error::{PixelForgeError, Result};
+use motion::{Field, Reference, SliceInter, Weighting};
 use pool::Pool;
 use slice::{Kind, SliceInfo};
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
+    sync::Arc,
 };
 
 fn invalid(message: impl Into<String>) -> PixelForgeError {
@@ -65,9 +72,17 @@ pub struct Picture {
     /// Of each slice.
     filters: Vec<Filter>,
     format: Format,
+    /// Whether a slice is a P or B slice, which gives every slice motion.
+    inter: bool,
+    /// The picture's region of the GPU's picture buffer, and how many it has.
+    region: u8,
+    regions: usize,
+    /// Output order: pictures go out by it, at most `reorder` of them held back.
+    order: (u64, i32),
+    reorder: usize,
 }
 
-/// The deblocking filter of a slice.
+/// The deblocking filter of a slice, and what else the GPU passes need of it.
 #[derive(Debug, Clone, Copy, Default)]
 struct Filter {
     /// disable_deblocking_filter_idc: 0 for every edge, 1 for none, 2 for those within the
@@ -75,6 +90,8 @@ struct Filter {
     disable: u32,
     /// slice_alpha_c0_offset_div2 and slice_beta_offset_div2.
     offsets: [i32; 2],
+    /// constrained_intra_pred_flag of its picture parameter set.
+    constrained_intra_pred: bool,
 }
 
 /// What the reconstruction needs beside the symbols, the same for every slice.
@@ -114,6 +131,7 @@ struct Headers {
 /// Decodes the entropy of whole pictures on a pool of threads.
 pub struct EntropyDecoder {
     headers: Headers,
+    dpb: Dpb,
     pool: Pool,
     pending: VecDeque<(Picture, pool::Ticket)>,
 }
@@ -124,6 +142,7 @@ impl EntropyDecoder {
     pub fn new(threads: NonZeroUsize, checked: bool) -> Result<Self> {
         Ok(Self {
             headers: Headers::default(),
+            dpb: Dpb::default(),
             pool: Pool::new(threads, checked)?,
             pending: VecDeque::new(),
         })
@@ -132,19 +151,20 @@ impl EntropyDecoder {
     /// Queue one coded picture, an Annex B access unit with any parameter sets before it.
     /// Never waits for a parse. Every picture queued holds memory for its symbols, so the
     /// caller bounds how many are [`pending`](Self::pending). After an error the picture is
-    /// not queued and the ones before it are unharmed.
+    /// not queued and the ones before it are unharmed, but the reference pictures may not
+    /// be what later ones expect: [`reset`](Self::reset), and go on from an IDR picture.
     pub fn submit(&mut self, access_unit: &[u8]) -> Result<()> {
-        self.submit_if(access_unit, |_, _| Ok(()))
+        self.submit_if(access_unit, |_| Ok(()))
     }
 
-    /// [`submit`](Self::submit), where `admit` can still refuse the picture by its format
-    /// and whether all its slices are I slices.
+    /// [`submit`](Self::submit), where `admit` can still refuse the picture by its format.
     fn submit_if(
         &mut self,
         access_unit: &[u8],
-        admit: impl FnOnce(&Format, bool) -> Result<()>,
+        admit: impl FnOnce(&Format) -> Result<()>,
     ) -> Result<()> {
         let mut slices: Vec<(SliceInfo, &[u8])> = Vec::new();
+        let mut headers: Vec<Header> = Vec::new();
         let mut format: Option<Format> = None;
         let mut key = false;
         for nal in parser::iter_nal_units(access_unit) {
@@ -161,7 +181,15 @@ impl EntropyDecoder {
                 }
                 NalType::Slice | NalType::IdrSlice => {
                     key |= nal.nal_type == NalType::IdrSlice;
-                    let (info, own) = self.headers.slice(&nal)?;
+                    let (info, own, header) = self.headers.slice(&nal)?;
+                    if let Some(first) = headers.first()
+                        && (first.nal_type, first.sps_id) != (header.nal_type, header.sps_id)
+                    {
+                        return Err(invalid(
+                            "H.264 picture: its slices disagree on IDR or sequence parameter set",
+                        ));
+                    }
+                    headers.push(header);
                     if let Some((first, _)) = slices.first()
                         && (first.width, first.size, first.cabac)
                             != (info.width, info.size, info.cabac)
@@ -199,9 +227,32 @@ impl EntropyDecoder {
         if end != 0 {
             return Err(invalid("H.264 picture: its first slice is missing"));
         }
-        let (first, _) = &slices[0];
         let format = format.expect("a slice sets it");
-        admit(&format, slices.iter().all(|(s, _)| s.kind == Kind::I))?;
+        admit(&format)?;
+        let inter = slices.iter().any(|(s, _)| s.kind != Kind::I);
+        let first = &headers[0];
+        let sps = self
+            .headers
+            .sps
+            .get(&first.sps_id)
+            .expect("a slice found it");
+        let place = self.dpb.begin(first, sps, !inter)?;
+        let field = Arc::new(Field::new(slices.iter().map(|(s, _)| s.first).collect()));
+        if inter {
+            for ((info, _), header) in slices.iter_mut().zip(&headers) {
+                let lists = match info.kind {
+                    Kind::I => Default::default(),
+                    kind => self.dpb.lists(&place, header, sps, kind == Kind::B)?,
+                };
+                info.inter = Some(Arc::new(SliceInter {
+                    lists,
+                    direct_spatial: header.inter.direct_spatial_mv_pred,
+                    poc: place.poc,
+                    weighting: header.weighting.clone(),
+                }));
+            }
+        }
+        let (first, _) = &slices[0];
         let picture = Picture {
             key,
             cabac: first.cabac,
@@ -210,8 +261,16 @@ impl EntropyDecoder {
             slices: Vec::new(),
             filters: slices.iter().map(|(info, _)| info.filter).collect(),
             format,
+            inter,
+            region: place.slot,
+            regions: self.dpb.regions,
+            order: (0, 0),
+            reorder: sps.reorder_depth().0,
         };
-        self.pending.push_back((picture, self.pool.submit(slices)));
+        let order = self.dpb.end(place, sps, field.clone());
+        let picture = Picture { order, ..picture };
+        self.pending
+            .push_back((picture, self.pool.submit(slices, field)));
         Ok(())
     }
 
@@ -244,6 +303,7 @@ impl EntropyDecoder {
     /// and a running one stops at its next macroblock row. Waits for those. Parameter sets
     /// are kept.
     pub fn reset(&mut self) {
+        self.dpb = Dpb::default();
         self.pool.cancel();
         for (_, ticket) in self.pending.drain(..) {
             // Whatever it holds was superseded, an error as well.
@@ -269,7 +329,7 @@ impl Headers {
         Ok((pps, sps))
     }
 
-    fn slice(&self, nal: &NalUnit) -> Result<(SliceInfo, Format)> {
+    fn slice(&self, nal: &NalUnit) -> Result<(SliceInfo, Format, Header)> {
         let (pps, sps) = self.parameters(nal.payload())?;
         if !sps.frame_mbs_only_flag {
             return Err(unsupported("field and macroblock adaptive frame coding"));
@@ -280,7 +340,8 @@ impl Headers {
         if pps.redundant_pic_cnt_present_flag {
             return Err(unsupported("redundant pictures"));
         }
-        let (header, mut r, active) = parser::parse_slice_header_reader(nal, sps, pps)?;
+        let (header, mut r, inter) = parser::parse_slice_header_reader(nal, sps, pps)?;
+        let active = inter.active_minus1;
         let used = match header.slice_type {
             SliceType::P => 1,
             SliceType::B => 2,
@@ -322,7 +383,10 @@ impl Headers {
                 "H.264 picture parameter set: a chroma quantizer offset is out of range",
             ));
         }
-        let mut filter = Filter::default();
+        let mut filter = Filter {
+            constrained_intra_pred: pps.constrained_intra_pred_flag,
+            ..Filter::default()
+        };
         if pps.deblocking_filter_control_present_flag {
             filter.disable = r.ue()?;
             if filter.disable != 1 {
@@ -382,7 +446,278 @@ impl Headers {
             context_variant,
             start_bit,
             filter,
+            inter: None,
         };
-        Ok((info, format))
+        let weighting = match (kind, pps.weighted_pred_flag, pps.weighted_bipred_idc) {
+            (Kind::P, true, _) | (Kind::B, _, 1) => {
+                Weighting::Explicit(inter.weights.clone().expect("the header has the table"))
+            }
+            (Kind::B, _, 2) => Weighting::Implicit,
+            _ => Weighting::Default,
+        };
+        let header = Header {
+            nal_type: nal.nal_type,
+            ref_idc: nal.ref_idc,
+            sps_id: pps.sps_id,
+            header,
+            inter,
+            weighting,
+        };
+        Ok((info, format, header))
     }
+}
+
+/// What the reference lists of a slice are built from.
+struct Header {
+    nal_type: NalType,
+    ref_idc: u8,
+    sps_id: u8,
+    header: SliceHeader,
+    inter: InterHeader,
+    weighting: Weighting,
+}
+
+/// A reference picture's own state beside the one [`DecodeDpb`] keeps.
+#[derive(Clone)]
+struct Held {
+    id: u32,
+    /// PicOrderCnt( ) of the frame, 0 after memory_management_control_operation 5.
+    poc: i32,
+    field: Arc<Field>,
+}
+
+/// The decoded picture buffer of the hybrid decoder. Its DPB slots are the regions of the
+/// GPU's picture buffer: a picture's GPU work runs after that of every picture before it,
+/// so a region can be used again as soon as the picture in it is not a reference.
+struct Dpb {
+    dpb: DecodeDpb,
+    /// One more than max_num_ref_frames, for the picture being decoded.
+    regions: usize,
+    pictures: [Option<Held>; MAX_DPB_SLOTS],
+    next_id: u32,
+    /// Grows at each IDR picture and memory_management_control_operation 5: the pictures
+    /// before go out first.
+    epoch: u64,
+    /// PrevRefFrameNum, None before the first IDR picture.
+    previous: Option<u32>,
+}
+
+impl Default for Dpb {
+    fn default() -> Self {
+        Self {
+            dpb: DecodeDpb::new(1, Arc::default()),
+            regions: 1,
+            pictures: Default::default(),
+            next_id: 0,
+            epoch: 0,
+            previous: None,
+        }
+    }
+}
+
+/// The picture being decoded.
+struct Place {
+    slot: u8,
+    state: PictureState,
+    /// PicOrderCnt( CurrPic ) as decoded, the lesser of its fields'.
+    poc: i32,
+    /// frame_num, which is CurrPicNum.
+    frame_num: u32,
+}
+
+impl Dpb {
+    /// The current picture's POC and region (8.2.1), before its slices' lists are built.
+    fn begin(&mut self, first: &Header, sps: &Sps, intra: bool) -> Result<Place> {
+        let header = &first.header;
+        if first.nal_type == NalType::IdrSlice {
+            let regions = usize::from(sps.max_num_ref_frames.max(1)) + 1;
+            if regions != self.regions {
+                *self = Self {
+                    dpb: DecodeDpb::new(regions, Arc::default()),
+                    regions,
+                    next_id: self.next_id,
+                    epoch: self.epoch,
+                    ..Self::default()
+                };
+            }
+        } else {
+            let previous = self.previous.ok_or_else(|| {
+                unsupported("a stream or a reset that goes on without an IDR picture")
+            })?;
+            if header.frame_num != previous
+                && header.frame_num != (previous + 1) % sps.max_frame_num()
+            {
+                return Err(unsupported("gaps in frame_num"));
+            }
+        }
+        let state = self
+            .dpb
+            .begin_picture(first.nal_type, first.ref_idc, header, sps, intra)?;
+        let slot = self.dpb.try_allocate_slot().ok_or_else(|| {
+            invalid("H.264 picture: more reference pictures than max_num_ref_frames")
+        })?;
+        let poc = state.coded_poc + first.inter.bottom_delta.min(0);
+        Ok(Place {
+            slot,
+            state,
+            poc,
+            frame_num: header.frame_num,
+        })
+    }
+
+    /// RefPicList0 and, for a B slice, RefPicList1 (8.2.4).
+    fn lists(
+        &self,
+        place: &Place,
+        header: &Header,
+        sps: &Sps,
+        b: bool,
+    ) -> Result<[Vec<Option<Reference>>; 2]> {
+        let max = sps.max_frame_num() as i32;
+        let current = place.frame_num as i32;
+        // PicNum of a short-term frame (8-28), LongTermPicNum of a long-term one.
+        let number = |r: &super::dpb::RefPicture| match r.long_term {
+            true => r.long_term_frame_idx as i32,
+            false if i32::from(r.frame_num) > current => i32::from(r.frame_num) - max,
+            false => i32::from(r.frame_num),
+        };
+        let mut references = Vec::new();
+        for r in self.dpb.references() {
+            let held = self.pictures[usize::from(r.slot)]
+                .as_ref()
+                .ok_or_else(|| invalid("H.264 decode: a reference picture has no state"))?;
+            let reference = Reference {
+                region: r.slot,
+                id: held.id,
+                poc: held.poc,
+                long_term: r.long_term,
+                field: held.field.clone(),
+            };
+            references.push((reference, number(r)));
+        }
+        let (mut short, mut long): (Vec<_>, Vec<_>) =
+            references.into_iter().partition(|(r, _)| !r.long_term);
+        long.sort_by_key(|(_, n)| *n);
+        let poc = place.poc;
+        let initial: [Vec<_>; 2] = match b {
+            // 8.2.4.2.1: by PicNum, the highest first.
+            false => {
+                short.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                [short.into_iter().chain(long).collect(), Vec::new()]
+            }
+            // 8.2.4.2.3: before the current picture by POC down, after it by POC up.
+            true => {
+                short.sort_by_key(|(r, _)| r.poc);
+                let before = short.iter().filter(|(r, _)| r.poc < poc).rev();
+                let after = short.iter().filter(|(r, _)| r.poc > poc);
+                let l0 = before.clone().chain(after.clone()).chain(&long);
+                let l0: Vec<_> = l0.cloned().collect();
+                let mut l1: Vec<_> = after.chain(before).chain(&long).cloned().collect();
+                let same = l0
+                    .iter()
+                    .map(|(r, _)| r.id)
+                    .eq(l1.iter().map(|(r, _)| r.id));
+                if l1.len() > 1 && same {
+                    l1.swap(0, 1);
+                }
+                [l0, l1]
+            }
+        };
+        let mut lists: [Vec<Option<Reference>>; 2] = Default::default();
+        for (l, initial) in initial.into_iter().enumerate() {
+            if l == 1 && !b {
+                break;
+            }
+            let active = header.inter.active_minus1[l] as usize + 1;
+            let modifications = &header.inter.modifications[l];
+            lists[l] = modify(initial, active, modifications, current, max)?;
+        }
+        Ok(lists)
+    }
+
+    /// Mark the reference pictures after the current one (8.2.5), and return its output
+    /// order.
+    fn end(&mut self, place: Place, sps: &Sps, field: Arc<Field>) -> (u64, i32) {
+        let Place {
+            slot, state, poc, ..
+        } = place;
+        self.dpb.end_picture(slot, &state, sps);
+        let reset = state.is_reference && state.marking.ops.contains(&Mmco::ForgetAll);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        // After memory_management_control_operation 5 the picture's POC is 0 (8.2.1).
+        let kept = if reset { 0 } else { poc };
+        self.pictures[usize::from(slot)] = state.is_reference.then(|| Held {
+            id,
+            poc: kept,
+            field,
+        });
+        if state.is_reference {
+            self.previous = Some(u32::from(state.frame_num));
+        }
+        if state.is_idr || reset {
+            self.epoch += 1;
+        }
+        (self.epoch, kept)
+    }
+}
+
+/// The initial list `initial` with ref_pic_list_modification( ) (8.2.4.3), `active`
+/// entries long.
+fn modify(
+    initial: Vec<(Reference, i32)>,
+    active: usize,
+    modifications: &[(u32, u32)],
+    current: i32,
+    max: i32,
+) -> Result<Vec<Option<Reference>>> {
+    let missing = || invalid("H.264 slice header: a list modification names no reference picture");
+    let mut list: Vec<Option<(Reference, i32)>> = initial.iter().cloned().map(Some).collect();
+    list.resize(active, None);
+    let mut predicted = current;
+    for (index, &(idc, value)) in modifications.iter().enumerate() {
+        let wanted = match idc {
+            0 | 1 => {
+                let difference = value as i32 + 1;
+                let mut no_wrap = match idc {
+                    0 => predicted - difference,
+                    _ => predicted + difference,
+                };
+                if no_wrap < 0 {
+                    no_wrap += max;
+                } else if no_wrap >= max {
+                    no_wrap -= max;
+                }
+                predicted = no_wrap;
+                let number = if no_wrap > current {
+                    no_wrap - max
+                } else {
+                    no_wrap
+                };
+                initial
+                    .iter()
+                    .find(|(r, n)| !r.long_term && *n == number)
+                    .ok_or_else(missing)?
+            }
+            _ => initial
+                .iter()
+                .find(|(r, n)| r.long_term && *n == value as i32)
+                .ok_or_else(missing)?,
+        };
+        if index >= active {
+            return Err(invalid(
+                "H.264 slice header: more list modifications than entries",
+            ));
+        }
+        list.insert(index, Some(wanted.clone()));
+        let id = wanted.0.id;
+        if let Some(later) = list[index + 1..]
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|(r, _)| r.id == id))
+        {
+            list.remove(index + 1 + later);
+        }
+        list.truncate(active);
+    }
+    Ok(list.into_iter().map(|e| e.map(|(r, _)| r)).collect())
 }

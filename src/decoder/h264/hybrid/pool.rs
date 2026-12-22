@@ -2,6 +2,7 @@
 
 use super::{
     SliceSymbols, invalid,
+    motion::{Field, Publish},
     slice::{self, SliceInfo},
 };
 use crate::error::{PixelForgeError, Result};
@@ -26,6 +27,8 @@ struct Task {
     index: usize,
     reply: mpsc::Sender<Reply>,
     cancelled: Arc<AtomicBool>,
+    /// Sets the slice's motion, or None if the task is dropped without it.
+    publish: Publish,
 }
 
 #[derive(Default)]
@@ -74,12 +77,20 @@ impl Shared {
                 index,
                 reply,
                 cancelled,
+                publish,
             } = task;
             let parse = match checked {
                 true => slice::parse::<true>,
                 false => slice::parse::<false>,
             };
-            let parsed = parse(&info, &payload, &mut rbsp, &mut symbols, &cancelled);
+            let parsed = parse(
+                &info,
+                &payload,
+                &mut rbsp,
+                &mut symbols,
+                &cancelled,
+                Some(publish),
+            );
             self.lock().payloads.push(payload);
             let result = match parsed {
                 Ok(true) => Ok(symbols),
@@ -151,7 +162,8 @@ impl Pool {
         Ok(pool)
     }
 
-    pub(super) fn submit(&self, slices: Vec<(SliceInfo, &[u8])>) -> Ticket {
+    /// Parse the slices of one picture, whose motion goes to `field`.
+    pub(super) fn submit(&self, slices: Vec<(SliceInfo, &[u8])>, field: Arc<Field>) -> Ticket {
         let (reply, replies) = mpsc::channel();
         let count = slices.len();
         for (index, (info, payload)) in slices.into_iter().enumerate() {
@@ -169,6 +181,10 @@ impl Pool {
                 index,
                 reply: reply.clone(),
                 cancelled: self.cancelled.clone(),
+                publish: Publish {
+                    field: field.clone(),
+                    slice: index,
+                },
             });
             self.shared.wake.notify_one();
         }

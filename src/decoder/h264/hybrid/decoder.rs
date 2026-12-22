@@ -16,16 +16,28 @@ pub type HybridFrame = ProResFrame;
 /// H.264 at 4:2:0, 4:2:2 and 4:4:4 with 8 or 10 bits, entropy on the CPU and reconstruction
 /// with Vulkan compute.
 ///
-/// So far it takes pictures of I slices only. Pictures come out in decode order.
+/// Frame pictures of I, P and B slices. Pictures come out in output order: by picture order
+/// count, with at most the stream's reorder depth held back, and every picture before an
+/// IDR picture or memory_management_control_operation 5 first.
 pub struct HybridDecoder {
     entropy: EntropyDecoder,
     gpu: Gpu,
     /// The tokens of the pictures the entropy decoder has, and the pictures on the GPU.
     /// They are older than the first ones.
     parsing: VecDeque<u64>,
-    running: VecDeque<(Slot, HybridFrame, u64)>,
+    running: VecDeque<(Slot, Decoded)>,
+    /// Decoded pictures that later ones may go out before.
+    waiting: Vec<Decoded>,
     output: VecDeque<(HybridFrame, u64)>,
     in_flight: usize,
+}
+
+/// A picture with its token, its output order and the reorder depth of its stream.
+struct Decoded {
+    frame: HybridFrame,
+    token: u64,
+    order: (u64, i32),
+    reorder: usize,
 }
 
 impl HybridDecoder {
@@ -41,6 +53,7 @@ impl HybridDecoder {
             gpu: Gpu::new(context)?,
             parsing: VecDeque::new(),
             running: VecDeque::new(),
+            waiting: Vec::new(),
             output: VecDeque::new(),
             in_flight: in_flight.get(),
         })
@@ -65,11 +78,13 @@ impl HybridDecoder {
         Ok(self.output.pop_front())
     }
 
-    /// Wait until every picture is ready to be taken.
+    /// Wait until every picture is decoded, and make all of them ready to be taken, as at
+    /// the end of a stream or of a seek.
     pub fn flush(&mut self) -> Result<()> {
         while !self.parsing.is_empty() || !self.running.is_empty() {
             self.finish_oldest()?;
         }
+        self.bump(0);
         Ok(())
     }
 
@@ -82,6 +97,7 @@ impl HybridDecoder {
             let (slot, ..) = self.running.pop_front().expect("front was present");
             self.gpu.idle.push(slot);
         }
+        self.waiting.clear();
         self.output.clear();
         Ok(())
     }
@@ -111,10 +127,20 @@ impl HybridDecoder {
         let mut picture = picture?;
         let mut slot = self.gpu.slot()?;
         let frame = self.gpu.planes(&picture.format)?;
-        let submitted = slot.submit(&mut picture, frame);
+        let pictures = self.gpu.pictures(&picture)?;
+        let submitted = slot.submit(&mut picture, pictures, frame);
+        let (order, reorder) = (picture.order, picture.reorder);
         self.entropy.recycle(picture);
         match submitted {
-            Ok(frame) => self.running.push_back((slot, frame, token)),
+            Ok(frame) => {
+                let decoded = Decoded {
+                    frame,
+                    token,
+                    order,
+                    reorder,
+                };
+                self.running.push_back((slot, decoded));
+            }
             Err(error) => {
                 self.gpu.idle.push(slot);
                 return Err(error);
@@ -130,17 +156,28 @@ impl HybridDecoder {
         let (slot, ..) = self.running.front().expect("just submitted");
         // Keep ownership on a host wait failure.
         slot.wait()?;
-        let (slot, frame, token) = self.running.pop_front().expect("front was present");
+        let (slot, decoded) = self.running.pop_front().expect("front was present");
         self.gpu.idle.push(slot);
-        self.output.push_back((frame, token));
+        let reorder = decoded.reorder;
+        self.waiting.push(decoded);
+        self.bump(reorder);
         Ok(())
+    }
+
+    /// Output pictures, the first in output order first, until at most `keep` wait and
+    /// none of them is before a newer IDR picture.
+    fn bump(&mut self, keep: usize) {
+        let newest = self.waiting.iter().map(|d| d.order.0).max();
+        while let Some((i, first)) = self.waiting.iter().enumerate().min_by_key(|(_, d)| d.order)
+            && (self.waiting.len() > keep || Some(first.order.0) < newest)
+        {
+            let decoded = self.waiting.swap_remove(i);
+            self.output.push_back((decoded.frame, decoded.token));
+        }
     }
 }
 
-fn admit(format: &Format, intra: bool) -> Result<()> {
-    if !intra {
-        return Err(unsupported("P and B slices"));
-    }
+fn admit(format: &Format) -> Result<()> {
     if format.chroma == 0 {
         return Err(unsupported("monochrome"));
     }

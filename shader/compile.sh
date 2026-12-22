@@ -20,7 +20,7 @@ echo "Written $FILE_SIZE bytes to $SPV_PATH"
 
 # The passes of the hybrid H.264 decoder.
 pass=0
-for name in residual intra output filter; do
+for name in residual intra output filter inter; do
     echo "Compiling h264_hybrid.comp → h264_$name.spv"
     glslc -x glsl --target-env=vulkan1.1 -O -DPASS=$pass \
         "$PROJECT_ROOT/shader/h264_hybrid.comp" -o "$PROJECT_ROOT/shader/h264_$name.spv"

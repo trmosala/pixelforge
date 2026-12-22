@@ -48,6 +48,9 @@ pub(crate) struct RefPicture {
 pub(crate) struct PictureState {
     /// Picture order count of the current picture.
     pub poc: i32,
+    /// TopFieldOrderCnt as decoded, before an MMCO 5 rebases `poc`: the picture's own
+    /// decoding uses it.
+    pub coded_poc: i32,
     /// `frame_num` of the current picture.
     pub frame_num: u16,
     /// Whether the current picture is an IDR.
@@ -164,6 +167,7 @@ impl DecodeDpb {
         // that PicOrderCnt(CurrPic) becomes 0, and the POC predictors reset
         // (clauses 8.2.1 and 8.2.5.4).
         let mmco5 = is_reference && header.marking.ops.contains(&Mmco::ForgetAll);
+        let coded_poc = poc;
         let mut frame_num = header.frame_num as u16;
         if mmco5 {
             poc = 0;
@@ -176,6 +180,7 @@ impl DecodeDpb {
 
         Ok(PictureState {
             poc,
+            coded_poc,
             frame_num,
             is_idr,
             is_reference,

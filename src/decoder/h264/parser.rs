@@ -697,19 +697,43 @@ pub struct SliceHeader {
     pub marking: RefPicMarking,
 }
 
+/// What a slice header says of inter prediction, which the Vulkan path leaves to the driver.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InterHeader {
+    /// num_ref_idx_l0_active_minus1 and num_ref_idx_l1_active_minus1.
+    pub active_minus1: [u32; 2],
+    pub direct_spatial_mv_pred: bool,
+    /// ref_pic_list_modification( ) per list: modification_of_pic_nums_idc and the
+    /// abs_diff_pic_num_minus1 or long_term_pic_num after it.
+    pub modifications: [Vec<(u32, u32)>; 2],
+    pub weights: Option<PredWeights>,
+    /// BottomFieldOrderCnt less TopFieldOrderCnt of a frame, as far as the slice header says:
+    /// delta_pic_order_cnt_bottom for picture order count type 0, and delta_pic_order_cnt[1]
+    /// with offset_for_top_to_bottom_field for type 1.
+    pub bottom_delta: i32,
+}
+
+/// pred_weight_table( ) (7.3.3.2), with the inferred values of absent weights.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PredWeights {
+    /// luma_log2_weight_denom and chroma_log2_weight_denom.
+    pub denominators: [u32; 2],
+    /// Per list and reference index: weight and offset of luma, Cb and Cr.
+    pub lists: [Vec<[[i32; 2]; 3]>; 2],
+}
+
 /// Parse the leading portion of a slice header.
 pub fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHeader> {
     Ok(parse_slice_header_reader(nal, sps, pps)?.0)
 }
 
-/// [`parse_slice_header`], with the reader left after `dec_ref_pic_marking()` and
-/// `num_ref_idx_l0_active_minus1` and `num_ref_idx_l1_active_minus1`, for a caller that
-/// reads the rest of the header.
+/// [`parse_slice_header`], with the reader left after `dec_ref_pic_marking()` and what the
+/// header says of inter prediction, for a caller that reads the rest of the header.
 pub(crate) fn parse_slice_header_reader<'a>(
     nal: &NalUnit<'a>,
     sps: &Sps,
     pps: &Pps,
-) -> Result<(SliceHeader, BitReader<'a>, [u32; 2])> {
+) -> Result<(SliceHeader, BitReader<'a>, InterHeader)> {
     let mut r = BitReader::new(nal.payload());
     let first_mb_in_slice = r.ue()?;
     let slice_type_raw = r.ue()?;
@@ -746,12 +770,12 @@ pub(crate) fn parse_slice_header_reader<'a>(
 
     let mut pic_order_cnt_lsb = 0u32;
     let mut delta_pic_order_cnt = [0i32; 2];
+    let mut inter = InterHeader::default();
     match sps.pic_order_cnt_type {
         0 => {
             pic_order_cnt_lsb = r.bits(sps.log2_max_pic_order_cnt_lsb_minus4 as u32 + 4)?;
             if pps.bottom_field_pic_order_in_frame_present_flag && !field_pic_flag {
-                // Bottom-field POC delta: parsed for alignment, unused for frames.
-                let _delta_pic_order_cnt_bottom = r.se()?;
+                inter.bottom_delta = r.se()?;
             }
         }
         1 if !sps.delta_pic_order_always_zero_flag => {
@@ -762,6 +786,11 @@ pub(crate) fn parse_slice_header_reader<'a>(
         }
         _ => {}
     }
+    if sps.pic_order_cnt_type == 1 {
+        inter.bottom_delta = sps
+            .offset_for_top_to_bottom_field
+            .saturating_add(delta_pic_order_cnt[1]);
+    }
 
     // From here the only field we need is dec_ref_pic_marking(), but it is not
     // at a fixed offset: everything before it must be parsed to find it.
@@ -769,7 +798,7 @@ pub(crate) fn parse_slice_header_reader<'a>(
         let _redundant_pic_cnt = r.ue()?;
     }
     if slice_type == SliceType::B {
-        let _direct_spatial_mv_pred_flag = r.flag()?;
+        inter.direct_spatial_mv_pred = r.flag()?;
     }
 
     let mut num_ref_idx_l0_active_minus1 = pps.num_ref_idx_l0_default_active_minus1 as u32;
@@ -790,7 +819,7 @@ pub(crate) fn parse_slice_header_reader<'a>(
         }
     }
 
-    parse_ref_pic_list_modification(&mut r, slice_type)?;
+    inter.modifications = parse_ref_pic_list_modification(&mut r, slice_type)?;
 
     let chroma_array_type = if sps.separate_colour_plane_flag {
         0
@@ -803,14 +832,15 @@ pub(crate) fn parse_slice_header_reader<'a>(
         _ => false,
     };
     if weighted {
-        parse_pred_weight_table(
+        inter.weights = Some(parse_pred_weight_table(
             &mut r,
             chroma_array_type,
             num_ref_idx_l0_active_minus1,
             num_ref_idx_l1_active_minus1,
             slice_type == SliceType::B,
-        )?;
+        )?);
     }
+    inter.active_minus1 = [num_ref_idx_l0_active_minus1, num_ref_idx_l1_active_minus1];
 
     let marking = if nal.ref_idc != 0 {
         parse_dec_ref_pic_marking(&mut r, nal.nal_type == NalType::IdrSlice)?
@@ -829,29 +859,33 @@ pub(crate) fn parse_slice_header_reader<'a>(
         delta_pic_order_cnt,
         marking,
     };
-    Ok((
-        header,
-        r,
-        [num_ref_idx_l0_active_minus1, num_ref_idx_l1_active_minus1],
-    ))
+    Ok((header, r, inter))
 }
 
-/// `ref_pic_list_modification()` (clause 7.3.3.1).
-///
-/// The reordered lists themselves are rebuilt by the driver from the slice
-/// data, so the syntax is parsed only to advance past it.
-fn parse_ref_pic_list_modification(r: &mut BitReader, slice_type: SliceType) -> Result<()> {
-    let modification_list = |r: &mut BitReader| -> Result<()> {
+/// `ref_pic_list_modification()` (clause 7.3.3.1). The Vulkan driver rebuilds the lists
+/// itself; the hybrid decoder applies the operations returned.
+fn parse_ref_pic_list_modification(
+    r: &mut BitReader,
+    slice_type: SliceType,
+) -> Result<[Vec<(u32, u32)>; 2]> {
+    let modification_list = |r: &mut BitReader| -> Result<Vec<(u32, u32)>> {
+        let mut ops = Vec::new();
         if !r.flag()? {
-            return Ok(());
+            return Ok(ops);
         }
         loop {
             match r.ue()? {
                 // abs_diff_pic_num_minus1 / long_term_pic_num
-                0..=2 => {
-                    let _ = r.ue()?;
+                idc @ 0..=2 => {
+                    // Each operation fills one entry of a list of at most 32.
+                    if ops.len() == 32 {
+                        return Err(PixelForgeError::InvalidInput(
+                            "H.264 decode: too many reference list modifications".to_string(),
+                        ));
+                    }
+                    ops.push((idc, r.ue()?));
                 }
-                3 => return Ok(()),
+                3 => return Ok(ops),
                 other => {
                     return Err(PixelForgeError::InvalidInput(format!(
                         "H.264 decode: invalid modification_of_pic_nums_idc {}",
@@ -862,49 +896,63 @@ fn parse_ref_pic_list_modification(r: &mut BitReader, slice_type: SliceType) -> 
         }
     };
 
+    let mut lists = [Vec::new(), Vec::new()];
     if !matches!(slice_type, SliceType::I | SliceType::Si) {
-        modification_list(r)?;
+        lists[0] = modification_list(r)?;
     }
     if slice_type == SliceType::B {
-        modification_list(r)?;
+        lists[1] = modification_list(r)?;
     }
-    Ok(())
+    Ok(lists)
 }
 
-/// `pred_weight_table()` (clause 7.3.3.2). Parsed only to advance past it.
+/// `pred_weight_table()` (clause 7.3.3.2).
 fn parse_pred_weight_table(
     r: &mut BitReader,
     chroma_array_type: u8,
     num_ref_idx_l0_active_minus1: u32,
     num_ref_idx_l1_active_minus1: u32,
     is_b: bool,
-) -> Result<()> {
-    let _luma_log2_weight_denom = r.ue()?;
-    if chroma_array_type != 0 {
-        let _chroma_log2_weight_denom = r.ue()?;
+) -> Result<PredWeights> {
+    let out_of_range =
+        || PixelForgeError::InvalidInput("H.264 decode: pred_weight_table out of range".into());
+    let luma = r.ue()?;
+    let chroma = if chroma_array_type != 0 { r.ue()? } else { 0 };
+    if luma > 7 || chroma > 7 {
+        return Err(out_of_range());
     }
-
-    let weights = |r: &mut BitReader, count: u32| -> Result<()> {
+    // 7.4.3.2: weights and offsets are -128 to 127.
+    let value = |r: &mut BitReader| -> Result<i32> {
+        let v = r.se()?;
+        (-128..=127)
+            .contains(&v)
+            .then_some(v)
+            .ok_or_else(out_of_range)
+    };
+    let weights = |r: &mut BitReader, count: u32| -> Result<Vec<[[i32; 2]; 3]>> {
+        let mut list = Vec::new();
         for _ in 0..=count {
+            let mut entry = [[1 << luma, 0], [1 << chroma, 0], [1 << chroma, 0]];
             if r.flag()? {
-                let _luma_weight = r.se()?;
-                let _luma_offset = r.se()?;
+                entry[0] = [value(r)?, value(r)?];
             }
             if chroma_array_type != 0 && r.flag()? {
-                for _ in 0..2 {
-                    let _chroma_weight = r.se()?;
-                    let _chroma_offset = r.se()?;
-                }
+                entry[1] = [value(r)?, value(r)?];
+                entry[2] = [value(r)?, value(r)?];
             }
+            list.push(entry);
         }
-        Ok(())
+        Ok(list)
     };
 
-    weights(r, num_ref_idx_l0_active_minus1)?;
+    let mut lists = [weights(r, num_ref_idx_l0_active_minus1)?, Vec::new()];
     if is_b {
-        weights(r, num_ref_idx_l1_active_minus1)?;
+        lists[1] = weights(r, num_ref_idx_l1_active_minus1)?;
     }
-    Ok(())
+    Ok(PredWeights {
+        denominators: [luma, chroma],
+        lists,
+    })
 }
 
 /// `dec_ref_pic_marking()` (clause 7.3.3.3).

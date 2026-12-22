@@ -38,19 +38,21 @@ cargo test --test dnx -- --ignored --nocapture
 where C narrows to 16 bits, so the two differ in the few samples of a block
 that overflows, which only heavy synthetic noise produced here.
 
-**h264_hybrid.comp** — intra reconstruction for the hybrid H.264 decoder, whose
-entropy decoding is on the CPU: Rec. ITU-T H.264 clauses 8.3, 8.5 and 8.7 for 4:2:0,
-4:2:2 and 4:4:4 at 8 and 10 bits. It is compiled four times, with `-DPASS=0` to
-`h264_residual.spv` (dequantizes and transforms every macroblock at once),
-`-DPASS=1` to `h264_intra.spv` (predicts one diagonal wave of macroblocks a
-dispatch), `-DPASS=2` to `h264_output.spv` (writes the cropped planes) and
-`-DPASS=3` to `h264_filter.spv` (the deblocking filter of clause 8.7, four waves
-behind the prediction). Its output is that of FFmpeg's software decoder:
+**h264_hybrid.comp** — reconstruction for the hybrid H.264 decoder, whose
+entropy decoding and motion derivation are on the CPU: Rec. ITU-T H.264 clauses 8.3,
+8.4.2, 8.5 and 8.7 for 4:2:0, 4:2:2 and 4:4:4 at 8 and 10 bits. It is compiled five
+times, with `-DPASS=0` to `h264_residual.spv` (dequantizes and transforms every
+macroblock at once), `-DPASS=4` to `h264_inter.spv` (predicts and weights every inter
+macroblock at once from the reference pictures), `-DPASS=1` to `h264_intra.spv`
+(predicts one diagonal wave of intra macroblocks a dispatch), `-DPASS=2` to
+`h264_output.spv` (writes the cropped planes) and `-DPASS=3` to `h264_filter.spv` (the
+deblocking filter of clause 8.7, four waves behind the prediction). Its output is that
+of FFmpeg's software decoder:
 
 ```bash
 cargo run --release -p pixelforge-tools --bin decode_h264_hybrid -- intra.264 > planes.yuv
 ffmpeg -i intra.264 -f rawvideo reference.yuv
-cargo test --test h264_hybrid_intra -- --ignored
+cargo test --test h264_hybrid_gpu -- --ignored
 ```
 
 ## Decoding a ProRes fixture

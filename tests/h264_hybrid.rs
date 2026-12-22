@@ -173,12 +173,15 @@ fn a_picture_that_fails_leaves_the_others() {
     let last = units[1].windows(3).rposition(|w| w == [0, 0, 1]).unwrap();
     decoder.submit(&units[1][..last]).unwrap();
     assert!(decoder.submit(&[0, 0, 1, 9, 0xf0]).is_err());
+    // A picture that takes motion from the failed one fails too; an IDR picture does not.
     decoder.submit(units[2]).unwrap();
+    decoder.submit(units[0]).unwrap();
     assert!(decoder.receive().unwrap().is_ok());
     assert!(matches!(
         decoder.receive().unwrap(),
         Err(PixelForgeError::InvalidInput(_))
     ));
+    assert!(decoder.receive().unwrap().is_err());
     assert!(decoder.receive().unwrap().is_ok());
     assert!(decoder.receive().is_none());
 }
@@ -216,8 +219,15 @@ fn a_reset_drops_what_is_queued_and_keeps_the_parameter_sets() {
     decoder.reset();
     assert_eq!(decoder.pending(), 0);
     assert!(decoder.receive().is_none());
-    // The next picture is the one submitted after the reset, whole.
+    // The references went with the queue: a picture that is not IDR is refused.
+    assert!(matches!(
+        decoder.submit(units[1]),
+        Err(PixelForgeError::Unsupported(_))
+    ));
+    // The next pictures are the ones submitted after the reset, whole.
+    decoder.submit(units[0]).unwrap();
     decoder.submit(units[1]).unwrap();
+    assert_eq!(line(&decoder.receive().unwrap().unwrap()), first);
     let after = line(&decoder.receive().unwrap().unwrap());
     assert_eq!(after, second(units[0], units[1]).unwrap());
     assert_ne!(after, first);

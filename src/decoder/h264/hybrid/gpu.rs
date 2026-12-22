@@ -17,6 +17,13 @@ use std::sync::Arc;
 
 type Planes = Arc<[ProResPlane]>;
 
+/// The samples of every picture the decoder keeps, one region each, and the words of one.
+pub(super) struct Pictures {
+    buffer: Buffer,
+    region: usize,
+    regions: usize,
+}
+
 pub(super) struct Gpu {
     passes: Arc<Passes>,
     transfer: Commands,
@@ -25,6 +32,8 @@ pub(super) struct Gpu {
     /// there are as many as were ever held at once.
     planes: Vec<Planes>,
     families: Vec<u32>,
+    /// Of the current format. Slots hold it until their next picture.
+    pictures: Option<Arc<Pictures>>,
 }
 
 impl Gpu {
@@ -35,7 +44,32 @@ impl Gpu {
             passes: Arc::new(Passes::new(ctx)?),
             idle: Vec::new(),
             planes: Vec::new(),
+            pictures: None,
         })
+    }
+
+    /// The picture buffer for `picture`'s format and number of regions. A new one starts
+    /// with an IDR picture, so none of its pictures references an old one.
+    pub fn pictures(&mut self, picture: &Picture) -> Result<Arc<Pictures>> {
+        let region = samples(&picture.format, picture.width, picture.height) as usize;
+        let regions = picture.regions;
+        if let Some(pictures) = &self.pictures
+            && (pictures.region, pictures.regions) == (region, regions)
+        {
+            return Ok(pictures.clone());
+        }
+        let limits = self.passes.ctx.device_properties().limits;
+        if 4 * region * regions > limits.max_storage_buffer_range as usize {
+            return Err(too_large());
+        }
+        self.pictures = None;
+        let buffer = Buffer::storage(&self.passes.ctx, region * regions, Default::default())?;
+        let pictures = Arc::new(Pictures {
+            buffer,
+            region,
+            regions,
+        });
+        Ok(self.pictures.insert(pictures).clone())
     }
 
     pub fn slot(&mut self) -> Result<Slot> {
@@ -91,15 +125,27 @@ fn too_large() -> PixelForgeError {
     PixelForgeError::NoSuitableDevice("H.264 picture exceeds device limits".into())
 }
 
-/// Residual, intra, output and filter passes, shared by every slot.
+/// Words of samples of one picture: two to a word, in macroblocks of 384, 512 or 768.
+fn samples(format: &Format, width: u32, height: u32) -> u32 {
+    [192, 256, 384][format.chroma as usize - 1] * width * height
+}
+
+/// Residual, intra, output, filter and inter passes, shared by every slot.
 struct Passes {
     ctx: VideoContext,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 4],
+    pipelines: [vk::Pipeline; 5],
 }
 
-const BUFFERS: usize = 4;
+/// The bindings: metadata, coefficients, residuals and pictures, the planes, and motion.
+const BINDINGS: usize = 6;
+const PLANES: usize = 4;
+const RESIDUAL: usize = 0;
+const INTRA: usize = 1;
+const OUTPUT: usize = 2;
+const FILTER: usize = 3;
+const INTER: usize = 4;
 
 impl Passes {
     fn new(ctx: VideoContext) -> Result<Self> {
@@ -108,12 +154,12 @@ impl Passes {
             ctx: ctx.clone(),
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 4],
+            pipelines: [vk::Pipeline::null(); 5],
         };
         let d = ctx.device();
-        let mut bindings = [vk::DescriptorSetLayoutBinding::default(); BUFFERS + 1];
+        let mut bindings = [vk::DescriptorSetLayoutBinding::default(); BINDINGS];
         for (i, binding) in bindings.iter_mut().enumerate() {
-            let (ty, count) = match i < BUFFERS {
+            let (ty, count) = match i != PLANES {
                 true => (vk::DescriptorType::STORAGE_BUFFER, 1),
                 false => (vk::DescriptorType::STORAGE_IMAGE, 3),
             };
@@ -133,7 +179,7 @@ impl Passes {
             let layouts = [passes.set_layout];
             let range = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(32)];
+                .size(40)];
             passes.layout = d
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -143,11 +189,12 @@ impl Passes {
                 )
                 .map_err(PixelForgeError::vk("vkCreatePipelineLayout"))?;
         }
-        let shaders: [&[u8]; 4] = [
+        let shaders: [&[u8]; 5] = [
             include_bytes!("../../../../shader/h264_residual.spv"),
             include_bytes!("../../../../shader/h264_intra.spv"),
             include_bytes!("../../../../shader/h264_output.spv"),
             include_bytes!("../../../../shader/h264_filter.spv"),
+            include_bytes!("../../../../shader/h264_inter.spv"),
         ];
         for (pipeline, bytes) in passes.pipelines.iter_mut().zip(shaders) {
             let none = vk::SpecializationInfo::default();
@@ -176,8 +223,10 @@ pub(super) struct Slot {
     descriptors: vk::DescriptorPool,
     set: vk::DescriptorSet,
     upload: Option<Upload>,
-    /// The bindings of the shader: metadata, coefficients, residuals and samples.
-    buffers: [Option<Buffer>; BUFFERS],
+    /// The slot's own bindings of the shader: metadata, coefficients, residuals and motion.
+    buffers: [Option<Buffer>; 4],
+    /// The picture buffer of its last picture, kept until the slot is used again.
+    pictures: Option<Arc<Pictures>>,
     passes: Arc<Passes>,
 }
 
@@ -190,6 +239,7 @@ impl Slot {
             set: vk::DescriptorSet::null(),
             upload: None,
             buffers: Default::default(),
+            pictures: None,
             passes: passes.clone(),
         };
         let size = |ty, count| vk::DescriptorPoolSize {
@@ -197,7 +247,7 @@ impl Slot {
             descriptor_count: count,
         };
         let sizes = [
-            size(vk::DescriptorType::STORAGE_BUFFER, BUFFERS as u32),
+            size(vk::DescriptorType::STORAGE_BUFFER, BINDINGS as u32 - 1),
             size(vk::DescriptorType::STORAGE_IMAGE, 3),
         ];
         let layouts = [passes.set_layout];
@@ -229,15 +279,25 @@ impl Slot {
         self.commands.completed()
     }
 
-    /// Reconstruct an intra picture into `planes`. The slot must be idle.
-    pub fn submit(&mut self, picture: &mut Picture, planes: Planes) -> Result<HybridFrame> {
+    /// Reconstruct a picture into its region of `pictures` and into `planes`. The slot must
+    /// be idle.
+    pub fn submit(
+        &mut self,
+        picture: &mut Picture,
+        pictures: Arc<Pictures>,
+        planes: Planes,
+    ) -> Result<HybridFrame> {
         // The macroblocks point into one list of coefficients for the whole picture.
         let mut coefficients = 0;
         let slices = picture.slices.iter_mut().zip(&picture.filters);
         for (index, (slice, filter)) in slices.enumerate() {
             // There are fewer than 2^18 macroblocks, and so slices. An offset is -6 to 6.
             let [alpha, beta] = filter.offsets.map(|o| (o + 6) as u32);
-            let word = index as u32 | filter.disable << 18 | alpha << 20 | beta << 24;
+            let word = index as u32
+                | filter.disable << 18
+                | alpha << 20
+                | beta << 24
+                | u32::from(filter.constrained_intra_pred) << 28;
             for macroblock in &mut slice.macroblocks {
                 macroblock.first_coefficient += coefficients;
                 macroblock.slice = word;
@@ -247,11 +307,20 @@ impl Slot {
         let (width, height) = (picture.width, picture.height);
         let format = &picture.format;
         let scales = tables::level_scale(&format.scaling);
-        // Two samples of 16 bits a word, in macroblocks of 384, 512 or 768.
-        let samples = [192, 256, 384][format.chroma as usize - 1] * width * height;
+        let samples = samples(format, width, height);
         let metadata = tables::LEVEL_SCALE as u32 + MACROBLOCK * width * height;
-        // A picture without a coefficient still needs a buffer to bind.
-        let words = [metadata, coefficients.max(1), samples, samples].map(|n| n as usize);
+        // After the blocks' words, where each slice's weight table starts, then the tables.
+        let mut tables = Vec::new();
+        let mut motion = 0;
+        if picture.inter {
+            motion = MOTION * width * height + picture.slices.len() as u32;
+            for slice in &picture.slices {
+                tables.push(motion);
+                motion += slice.weights.len() as u32;
+            }
+        }
+        // A picture without a coefficient or motion still needs a buffer to bind.
+        let words = [metadata, coefficients.max(1), samples, motion.max(1)].map(|n| n as usize);
 
         let ctx = &self.passes.ctx;
         let limits = ctx.device_properties().limits;
@@ -264,10 +333,11 @@ impl Slot {
         {
             return Err(too_large());
         }
-        let upload = Upload::reserve(&mut self.upload, ctx, words[0] + words[1])?;
+        let upload = Upload::reserve(&mut self.upload, ctx, words[0] + words[1] + words[3])?;
         for (buffer, words) in self.buffers.iter_mut().zip(words) {
             Buffer::reserve(buffer, ctx, words)?;
         }
+        self.pictures = Some(pictures.clone());
         let buffers = self
             .buffers
             .each_ref()
@@ -283,9 +353,15 @@ impl Slot {
             buffers[0],
         );
         let coefficients = slices.iter().map(|s| &s.coefficients[..]);
-        upload.stage_parts(cmd, end, coefficients, buffers[1]);
+        let end = upload.stage_parts(cmd, end, coefficients, buffers[1]);
+        if picture.inter {
+            let blocks = slices.iter().map(|s| &s.motion[..]);
+            let weights = slices.iter().map(|s| &s.weights[..]);
+            let parts = blocks.chain([&tables[..]]).chain(weights);
+            upload.stage_parts(cmd, end, parts, buffers[3]);
+        }
 
-        self.bind(&buffers, words, &planes);
+        self.bind(&buffers, words, &pictures, &planes);
         let d = ctx.device();
         let stage = vk::PipelineStageFlags::COMPUTE_SHADER;
         let (read, write) = (vk::AccessFlags::SHADER_READ, vk::AccessFlags::SHADER_WRITE);
@@ -317,6 +393,8 @@ impl Slot {
                 0,
                 format.offset.0,
                 format.offset.1,
+                u32::from(picture.region),
+                pictures.region as u32,
             ],
         );
         let (undefined, general) = (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
@@ -327,8 +405,15 @@ impl Slot {
             .collect();
         let copied = vk::AccessFlags::TRANSFER_WRITE;
         let transfer = vk::PipelineStageFlags::TRANSFER;
+        // The pictures before this one, on the same queue, have written the samples it
+        // predicts from and are done with the region it writes.
+        barrier(stage, stage, write, read | write, &[]);
         barrier(transfer, stage, copied, read, &initial);
-        run(0, [width, height]);
+        run(RESIDUAL, [width, height]);
+        if picture.inter {
+            barrier(stage, stage, write, read, &[]);
+            run(INTER, [width, height]);
+        }
         let waves = width + 2 * (height - 1);
         let run_wave = |pipeline, wave: u32| {
             push(WAVE, &[wave]);
@@ -345,27 +430,44 @@ impl Slot {
         for wave in 0..waves + if filtered { BEHIND } else { 0 } {
             barrier(stage, stage, write, read | write, &[]);
             if wave < waves {
-                run_wave(1, wave);
+                run_wave(INTRA, wave);
             }
             if filtered && wave >= BEHIND {
-                run_wave(3, wave - BEHIND);
+                run_wave(FILTER, wave - BEHIND);
             }
         }
         barrier(stage, stage, write, read, &[]);
         let extent = planes[0].extent();
-        run(2, [extent.width.div_ceil(8), extent.height.div_ceil(8)]);
+        run(
+            OUTPUT,
+            [extent.width.div_ceil(8), extent.height.div_ceil(8)],
+        );
         let all = vk::PipelineStageFlags::ALL_COMMANDS;
         barrier(stage, all, write, vk::AccessFlags::MEMORY_READ, &[]);
         let ready = self.commands.submit(None)?;
         Ok(HybridFrame { planes, ready })
     }
 
-    fn bind(&self, buffers: &[&Buffer; BUFFERS], words: [usize; BUFFERS], planes: &Planes) {
-        let buffers: [_; BUFFERS] = std::array::from_fn(|i| {
+    fn bind(
+        &self,
+        buffers: &[&Buffer; 4],
+        words: [usize; 4],
+        pictures: &Pictures,
+        planes: &Planes,
+    ) {
+        let info = |buffer: &Buffer, words: usize| {
             [vk::DescriptorBufferInfo::default()
-                .buffer(buffers[i].handle)
-                .range(4 * words[i] as u64)]
-        });
+                .buffer(buffer.handle)
+                .range(4 * words as u64)]
+        };
+        // By binding: the slot's three, the pictures, and the slot's motion.
+        let buffers = [
+            info(buffers[0], words[0]),
+            info(buffers[1], words[1]),
+            info(buffers[2], words[2]),
+            info(&pictures.buffer, pictures.region * pictures.regions),
+            info(buffers[3], words[3]),
+        ];
         let images: [_; 3] = std::array::from_fn(|i| {
             vk::DescriptorImageInfo::default()
                 .image_view(planes[i].view())
@@ -378,15 +480,15 @@ impl Slot {
         };
         let mut writes: Vec<_> = buffers
             .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                write(i)
+            .zip([0, 1, 2, 3, 5])
+            .map(|(info, binding)| {
+                write(binding)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(info)
             })
             .collect();
         writes.push(
-            write(BUFFERS)
+            write(PLANES)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&images),
         );
@@ -416,6 +518,8 @@ impl Drop for Slot {
 const WAVE: u32 = 20;
 /// Words of a [`Macroblock`], as the shader declares it.
 const MACROBLOCK: u32 = 8;
+/// Words of motion of a macroblock: those of its 16 blocks.
+const MOTION: u32 = 16 * super::motion::WORDS as u32;
 
 fn words_of(macroblocks: &[Macroblock]) -> &[u32] {
     const { assert!(size_of::<Macroblock>() == 4 * MACROBLOCK as usize) };

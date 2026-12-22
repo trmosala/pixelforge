@@ -7,16 +7,19 @@
 // wave of macroblocks (x, y) with x + 2 * y == pc.wave at a time.
 // PASS 2 (h264_output.spv) copies the visible rectangle to the frame's planes.
 // PASS 3 (h264_filter.spv) is the deblocking filter of one macroblock, in the same waves.
+// PASS 4 (h264_inter.spv) predicts one inter macroblock from its reference pictures and
+// adds the residual. Every macroblock at once, before the intra waves.
 //
 // Residuals and samples are two to a word, the even column in the low half. Blocks start
-// on even columns, so no two invocations write one word.
+// on even columns, so no two invocations write one word. The samples of every picture the
+// decoder keeps are in one buffer, a region each; the current picture's is pc.region.
 #version 450
 #ifndef PASS
 #define PASS 0
 #endif
 #if PASS == 0
 layout(local_size_x = 64) in;
-#elif PASS == 1 || PASS == 3
+#elif PASS == 1 || PASS == 3 || PASS == 4
 // 32 lanes for each component.
 layout(local_size_x = 96) in;
 #else
@@ -30,7 +33,7 @@ struct Macroblock {
     uint first;
     uint count;         // coefficients, then the coded mask of luma
     uint coded;
-    uint slice;         // its index, and from bit 18 its filter: see gpu.rs
+    uint slice;         // its index, from bit 18 its filter, bit 28 constrained intra: gpu.rs
 };
 layout(std430, binding = 0) readonly buffer Metadata {
     // LevelScale4x4 and LevelScale8x8 (8.5.9) by qP % 6, scaling list and raster place.
@@ -41,12 +44,19 @@ layout(std430, binding = 1) readonly buffer Coefficients { uint coefficients[]; 
 layout(std430, binding = 2) buffer Residuals { uint residuals[]; };
 layout(std430, binding = 3) buffer Samples { uint samples[]; };
 layout(binding = 4, r32ui) uniform writeonly uimage2D planes[3];
+// Per 4x4 block of each macroblock: the vectors of lists 0 and 1, and the regions of their
+// pictures (31 for none) with the slice's weight entry from bit 10. Then the first word of
+// each slice's weight table: entries of eight words, logWD, w0, w1, o0 and o1 per component
+// two to a word.
+layout(std430, binding = 5) readonly buffer Motion { uint motion[]; };
 layout(push_constant) uniform Constants {
     uvec2 size;         // in macroblocks
     uint chroma;        // ChromaArrayType, 1 to 3
     uint depth[2];      // luma, chroma
     uint wave;
     uvec2 crop;         // the visible rectangle's first luma sample
+    uint region;        // the current picture's, and the words of one
+    uint regionWords;
 } pc;
 
 const uint INTER = 0, INTRA_4X4 = 1, INTRA_8X8 = 2, INTRA_16X16 = 3, PCM = 4;
@@ -64,12 +74,18 @@ uint wordOf(uint c, uvec2 at) {
     return (start + at.y * plane.x + at.x) / 2;
 }
 int depthOf(uint c) { return int(pc.depth[min(c, 1)]); }
+// The word of sample (x, y) of component c of the picture in `region`.
+uint sampleWord(uint region, uint c, uvec2 at) { return region * pc.regionWords + wordOf(c, at); }
 
-#if PASS == 1 || PASS == 3
+#if PASS == 1 || PASS == 3 || PASS == 4
 uint component;
 int sampleAt(uvec2 position) {
-    uint word = samples[wordOf(component, position)];
+    uint word = samples[sampleWord(pc.region, component, position)];
     return int((position.x & 1) != 0 ? word >> 16 : word & 0xffff);
+}
+int residualAt(uvec2 position) {
+    uint word = residuals[wordOf(component, position)];
+    return (position.x & 1) != 0 ? int(word) >> 16 : int(word << 16) >> 16;
 }
 // This invocation's macroblock of the wave, from the wave's lowest row.
 uvec2 macroblockAt() {
@@ -348,9 +364,10 @@ int mean(bool above, bool beside, int x, int y, int n) {
     return (sum + count / 2) / count;
 }
 
-int residualAt(uvec2 position) {
-    uint word = residuals[wordOf(component, position)];
-    return (position.x & 1) != 0 ? int(word) >> 16 : int(word << 16) >> 16;
+// The slice word compares the slice and its filter, which are the same for a slice.
+bool usable(Macroblock neighbour, uint slice, bool constrained) {
+    return (neighbour.slice & 0x0fffffff) == (slice & 0x0fffffff)
+        && !(constrained && (neighbour.kind & 255) == INTER);
 }
 
 void main() {
@@ -363,12 +380,15 @@ void main() {
     ivec2 extent = ivec2(blockSize(component));
     uvec2 base = mbAt * uvec2(extent);
 
-    // 6.4.9: a neighbour is available in the same slice, and they all come earlier.
-    bool hasA = mbAt.x > 0 && macroblocks[address - 1].slice == mb.slice;
-    bool hasB = mbAt.y > 0 && macroblocks[address - pc.size.x].slice == mb.slice;
+    // 6.4.9: a neighbour is available in the same slice, and they all come earlier. With
+    // constrained_intra_pred_flag an inter one is not available for intra prediction.
+    bool constrained = (mb.slice >> 28) != 0;
+    bool hasA = mbAt.x > 0 && usable(macroblocks[address - 1], mb.slice, constrained);
+    bool hasB = mbAt.y > 0 && usable(macroblocks[address - pc.size.x], mb.slice, constrained);
     bool hasC = mbAt.y > 0 && mbAt.x + 1 < pc.size.x
-        && macroblocks[address - pc.size.x + 1].slice == mb.slice;
-    bool hasD = mbAt.y > 0 && mbAt.x > 0 && macroblocks[address - pc.size.x - 1].slice == mb.slice;
+        && usable(macroblocks[address - pc.size.x + 1], mb.slice, constrained);
+    bool hasD = mbAt.y > 0 && mbAt.x > 0
+        && usable(macroblocks[address - pc.size.x - 1], mb.slice, constrained);
     for (int i = lane; i < STRIDE + 16; i += 32) {
         bool above = i < STRIDE;
         ivec2 p = above ? ivec2(i - 1, -1) : ivec2(-1, i - STRIDE);
@@ -451,7 +471,7 @@ void main() {
     if (kind == INTER) return;
     for (int i = lane; i < extent.x * extent.y / 2; i += 32) {
         int x = 2 * (i % (extent.x / 2)), y = i / (extent.x / 2);
-        samples[wordOf(component, base + uvec2(x, y))] =
+        samples[sampleWord(pc.region, component, base + uvec2(x, y))] =
             uint(s[at(x, y)]) | uint(s[at(x + 1, y)]) << 16;
     }
 }
@@ -462,17 +482,63 @@ void main() {
 shared int s[3 * 20 * 20];
 int at(int x, int y) { return int(component) * 400 + (y + 4) * 20 + x + 4; }
 
-// Tables 8-16 and 8-17, the last for bS 3.
+// Tables 8-16 and 8-17, the last for bS 1, 2 and 3.
 const int ALPHA[52] = int[](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10,
     12, 13, 15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162,
     182, 203, 226, 255, 255);
 const int BETA[52] = int[](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4,
     4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18);
-const int TC0[52] = int[](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+const int TC0[3 * 52] = int[](
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25);
 
+// bS of each luma edge segment of the macroblock: vertical edges then horizontal ones, by
+// edge and then by the 4x4 block along it.
+shared int strength[32];
+
+ivec2 vectorOf(uint word) { return ivec2(int(word << 16) >> 16, int(word) >> 16); }
+bool far(ivec2 a, ivec2 b) { return any(greaterThanEqual(abs(a - b), ivec2(4))); }
+
+// Whether the two 4x4 blocks are predicted from different pictures, from a different number
+// of vectors, or by vectors a whole sample or more apart (8.7.2.1, bS 1, frames).
+bool differ(uint p, uint q) {
+    uint rp0 = motion[p + 2] & 31, rp1 = (motion[p + 2] >> 5) & 31;
+    uint rq0 = motion[q + 2] & 31, rq1 = (motion[q + 2] >> 5) & 31;
+    ivec2 p0 = vectorOf(motion[p]), p1 = vectorOf(motion[p + 1]);
+    ivec2 q0 = vectorOf(motion[q]), q1 = vectorOf(motion[q + 1]);
+    uint np = uint(rp0 != 31) + uint(rp1 != 31), nq = uint(rq0 != 31) + uint(rq1 != 31);
+    if (np != nq) return true;
+    if (np == 1) {
+        uint rp = rp0 != 31 ? rp0 : rp1, rq = rq0 != 31 ? rq0 : rq1;
+        return rp != rq || far(rp0 != 31 ? p0 : p1, rq0 != 31 ? q0 : q1);
+    }
+    if (!((rp0 == rq0 && rp1 == rq1) || (rp0 == rq1 && rp1 == rq0))) return true;
+    if (rp0 != rp1) return rp0 == rq0 ? far(p0, q0) || far(p1, q1) : far(p0, q1) || far(p1, q0);
+    return (far(p0, q0) || far(p1, q1)) && (far(p0, q1) || far(p1, q0));
+}
+
+// bS of the segment of luma edge `edge` (8.7.2.1) along block `along`, or 0 if not filtered.
+int strengthOf(uint address, Macroblock mb, bool haveOutside, uint horizontal, int edge, int along) {
+    if (edge == 0 && !haveOutside) return 0;
+    ivec2 q = horizontal != 0 ? ivec2(along, edge) : ivec2(edge, along);
+    ivec2 p = q - (horizontal != 0 ? ivec2(0, 1) : ivec2(1, 0));
+    uint other = address;
+    if (p.x < 0) { other = address - 1; p.x = 3; }
+    if (p.y < 0) { other = address - pc.size.x; p.y = 3; }
+    Macroblock pm = macroblocks[other];
+    if ((mb.kind & 255) != INTER || (pm.kind & 255) != INTER) return edge == 0 ? 4 : 3;
+    // The luma blocks' coefficients alone, in 4:4:4 as well, as FFmpeg reads 8.7.2.1.
+    uint bq = uint(q.x + 4 * q.y), bp = uint(p.x + 4 * p.y);
+    if ((((mb.count >> 16) >> bq) & 1) != 0 || (((pm.count >> 16) >> bp) & 1) != 0) return 2;
+    return differ(48 * other + 3 * bp, 48 * address + 3 * bq) ? 1 : 0;
+}
+
 // 8.7.2.2 to 8.7.2.4 for the samples across an edge at `q`, `step` apart. A strong edge has
-// bS 4 and another bS 3.
+// bS 4, and `tc0` is that of another's bS.
 void filterLine(int q, int step, bool strong, int alpha, int beta, int tc0) {
     int p0 = s[q - step], p1 = s[q - 2 * step], q0 = s[q], q1 = s[q + step];
     if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta || abs(q1 - q0) >= beta) return;
@@ -533,23 +599,37 @@ void main() {
             continue;
         s[at(p.x, p.y)] = sampleAt(uvec2(base + p));
     }
-    barrier();
-    // Vertical edges from left to right, then horizontal ones from the top.
+    bool haveOutside[2];
     for (uint horizontal = 0; horizontal < 2; ++horizontal) {
         uint outside = address - (horizontal != 0 ? pc.size.x : 1);
-        bool haveOutside = (horizontal != 0 ? mbAt.y : mbAt.x) > 0
-            && (disable == 0 || macroblocks[outside].slice == mb.slice);
+        haveOutside[horizontal] = (horizontal != 0 ? mbAt.y : mbAt.x) > 0
+            && (disable == 0 || (macroblocks[outside].slice & 0x3ffff) == (mb.slice & 0x3ffff));
+    }
+    if (gl_LocalInvocationIndex < 32) {
+        uint i = gl_LocalInvocationIndex;
+        strength[i] = strengthOf(address, mb, haveOutside[i >> 4], i >> 4, int(i >> 2) & 3, int(i) & 3);
+    }
+    barrier();
+    // Vertical edges from left to right, then horizontal ones from the top. A chroma edge
+    // takes the bS of the luma samples it is subsampled from (8.7.2.1).
+    for (uint horizontal = 0; horizontal < 2; ++horizontal) {
+        uint outside = address - (horizontal != 0 ? pc.size.x : 1);
         int across = horizontal != 0 ? extent.y : extent.x, along = horizontal != 0 ? extent.x : extent.y;
+        int subAcross = 16 / across, subAlong = 16 / along;
         for (int edge = 0; edge < 4; ++edge) {
             bool wide = (mb.kind >> 24) != 0 && likeLuma(component);
-            if (4 * edge < across && !(wide && (edge & 1) != 0) && (edge > 0 || haveOutside)) {
+            if (4 * edge < across && !(wide && (edge & 1) != 0) && (edge > 0 || haveOutside[horizontal])) {
                 int own = quantizer(mb);
                 int qp = (own + (edge > 0 ? own : quantizer(macroblocks[outside])) + 1) >> 1;
                 int a = clamp(qp + offsetA, 0, 51), b = clamp(qp + offsetB, 0, 51);
-                for (int k = lane; k < along; k += 32)
+                int first = int(horizontal) * 16 + 4 * edge * subAcross;
+                for (int k = lane; k < along; k += 32) {
+                    int bS = strength[first + k * subAlong / 4];
+                    if (bS == 0) continue;
                     filterLine(horizontal != 0 ? at(k, 4 * edge) : at(4 * edge, k),
-                        horizontal != 0 ? 20 : 1, edge == 0, ALPHA[a] << scale, BETA[b] << scale,
-                        TC0[a] << scale);
+                        horizontal != 0 ? 20 : 1, bS == 4, ALPHA[a] << scale, BETA[b] << scale,
+                        TC0[52 * (min(bS, 3) - 1) + a] << scale);
+                }
             }
             barrier();
         }
@@ -558,8 +638,125 @@ void main() {
         ivec2 p = ivec2(2 * (i % 10), i / 10) - 4;
         if (any(greaterThanEqual(p, extent)) || (p.x < 0 && p.y < 0) || any(lessThan(base + p, ivec2(0))))
             continue;
-        samples[wordOf(component, uvec2(base + p))] =
+        samples[sampleWord(pc.region, component, uvec2(base + p))] =
             uint(s[at(p.x, p.y)]) | uint(s[at(p.x + 1, p.y)]) << 16;
+    }
+}
+
+#elif PASS == 4
+
+int most;
+uint region;
+// A sample of the reference picture in `region`, the nearest inside it (8-228, 8-232).
+int refAt(ivec2 p) {
+    ivec2 plane = ivec2(pc.size * blockSize(component));
+    uvec2 q = uvec2(clamp(p, ivec2(0), plane - 1));
+    uint word = samples[sampleWord(region, component, q)];
+    return int((q.x & 1) != 0 ? word >> 16 : word & 0xffff);
+}
+
+int tap(int e, int f, int g, int h, int i, int j) { return e - 5 * f + 20 * (g + h) - 5 * i + j; }
+// b1 and h1 of 8.4.2.2.1: the half samples right of and below integer sample p.
+int across(ivec2 p) {
+    return tap(refAt(p + ivec2(-2, 0)), refAt(p + ivec2(-1, 0)), refAt(p), refAt(p + ivec2(1, 0)),
+        refAt(p + ivec2(2, 0)), refAt(p + ivec2(3, 0)));
+}
+int down(ivec2 p) {
+    return tap(refAt(p + ivec2(0, -2)), refAt(p + ivec2(0, -1)), refAt(p), refAt(p + ivec2(0, 1)),
+        refAt(p + ivec2(0, 2)), refAt(p + ivec2(0, 3)));
+}
+int clip1(int v) { return clamp(v, 0, most); }
+int halfAcross(ivec2 p) { return clip1((across(p) + 16) >> 5); }
+int halfDown(ivec2 p) { return clip1((down(p) + 16) >> 5); }
+int middle(ivec2 p) {
+    int j1 = tap(across(p + ivec2(0, -2)), across(p + ivec2(0, -1)), across(p), across(p + ivec2(0, 1)),
+        across(p + ivec2(0, 2)), across(p + ivec2(0, 3)));
+    return clip1((j1 + 512) >> 10);
+}
+
+// The luma sample at quarter-sample offset f from integer sample p (Table 8-12).
+int luma(ivec2 p, ivec2 f) {
+    ivec2 right = ivec2(1, 0), below = ivec2(0, 1);
+    if (f.x == 0 && f.y == 0) return refAt(p);
+    if (f.y == 0) {
+        int b = halfAcross(p);
+        return f.x == 2 ? b : (refAt(f.x == 1 ? p : p + right) + b + 1) >> 1;
+    }
+    if (f.x == 0) {
+        int h = halfDown(p);
+        return f.y == 2 ? h : (refAt(f.y == 1 ? p : p + below) + h + 1) >> 1;
+    }
+    if (f.x == 2 || f.y == 2) {
+        int j = middle(p);
+        if (f.x == 2 && f.y == 2) return j;
+        if (f.x == 2) return (halfAcross(f.y == 1 ? p : p + below) + j + 1) >> 1;
+        return (halfDown(f.x == 1 ? p : p + right) + j + 1) >> 1;
+    }
+    return (halfAcross(f.y == 1 ? p : p + below) + halfDown(f.x == 1 ? p : p + right) + 1) >> 1;
+}
+
+// The chroma sample at eighth-sample offset f from integer sample p (8-266).
+int chromaSample(ivec2 p, ivec2 f) {
+    return ((8 - f.x) * (8 - f.y) * refAt(p) + f.x * (8 - f.y) * refAt(p + ivec2(1, 0))
+        + (8 - f.x) * f.y * refAt(p + ivec2(0, 1)) + f.x * f.y * refAt(p + ivec2(1, 1)) + 32) >> 6;
+}
+
+// The prediction of sample `at` of the component from one list's vector (8.4.2.2).
+int predicted(uint vector, ivec2 at) {
+    ivec2 mv = ivec2(int(vector << 16) >> 16, int(vector) >> 16);
+    if (likeLuma(component)) return luma(at + (mv >> 2), mv & 3);
+    if (pc.chroma == 1) return chromaSample(at + (mv >> 3), mv & 7);
+    // 4:2:2: an eighth of a sample across and a quarter down (8-229 to 8-232).
+    return chromaSample(at + ivec2(mv.x >> 3, mv.y >> 2), ivec2(mv.x & 7, (mv.y & 3) << 1));
+}
+
+// Value k of a weight table entry.
+int weightAt(uint entry, uint k) {
+    uint word = motion[entry + k / 2];
+    return (k & 1) != 0 ? int(word) >> 16 : int(word << 16) >> 16;
+}
+
+void main() {
+    uvec2 mbAt = gl_WorkGroupID.xy;
+    uint address = mbAt.y * pc.size.x + mbAt.x;
+    Macroblock mb = macroblocks[address];
+    if ((mb.kind & 255) != INTER) return;
+    component = gl_LocalInvocationIndex / 32;
+    uint lane = gl_LocalInvocationIndex % 32;
+    uvec2 extent = blockSize(component), sub = uvec2(16) / extent;
+    uvec2 base = mbAt * extent;
+    most = (1 << depthOf(component)) - 1;
+    uint table = motion[48 * pc.size.x * pc.size.y + (mb.slice & 0x3ffff)];
+    for (uint i = lane; i < extent.x * extent.y / 2; i += 32) {
+        uvec2 first = uvec2(2 * (i % (extent.x / 2)), i / (extent.x / 2));
+        uint word = 0;
+        for (uint k = 0; k < 2; ++k) {
+            uvec2 local = first + uvec2(k, 0), luma = local * sub;
+            uint block = 48 * address + 3 * ((luma.x >> 2) + 4 * (luma.y >> 2));
+            uint regions = motion[block + 2];
+            uint entry = table + 8 * (regions >> 10);
+            // 8.4.2.3: logWD, w0, w1, o0 and o1.
+            int w[5];
+            for (uint v = 0; v < 5; ++v) w[v] = weightAt(entry, 5 * component + v);
+            int p[2];
+            bool used[2];
+            for (uint l = 0; l < 2; ++l) {
+                region = (regions >> (5 * l)) & 31;
+                used[l] = region != 31;
+                if (used[l]) p[l] = predicted(motion[block + l], ivec2(base + local));
+            }
+            int value;
+            if (used[0] && used[1]) {
+                value = ((p[0] * w[1] + p[1] * w[2] + (1 << w[0])) >> (w[0] + 1)) + ((w[3] + w[4] + 1) >> 1);
+            } else {
+                uint l = used[0] ? 0 : 1;
+                int scaled = p[l] * w[1 + l];
+                value = (w[0] >= 1 ? (scaled + (1 << (w[0] - 1))) >> w[0] : scaled) + w[3 + l];
+            }
+            value = clip1(clip1(value) + residualAt(base + local));
+            word |= uint(value) << (16 * k);
+        }
+        samples[sampleWord(pc.region, component, base + first)] = word;
     }
 }
 
@@ -567,7 +764,7 @@ void main() {
 
 uvec4 visible(uint c, uvec2 to) {
     uvec2 from = to + pc.crop * blockSize(c) / 16;
-    uint word = samples[wordOf(c, from)];
+    uint word = samples[sampleWord(pc.region, c, from)];
     return uvec4((from.x & 1) != 0 ? word >> 16 : word & 0xffff);
 }
 
