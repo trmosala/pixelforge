@@ -356,6 +356,10 @@ fn admit(picture: &Picture) -> Result<()> {
     if !matches!(depths(picture), [8, 8] | [10, 10] | [12, 12]) {
         return Err(unsupported("samples of other than 8, 10 or 12 bits"));
     }
+    // The lists have twelve bits for a place in 4x4 blocks. Level 6.2 allows 16,888 samples.
+    if picture.width.max(picture.height) > 4 << 12 {
+        return Err(unsupported("more than 16,384 samples on a side"));
+    }
     let (width, height) = sps.display_dimensions();
     if width == 0 || height == 0 {
         return Err(invalid("its conformance window leaves nothing"));

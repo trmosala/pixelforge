@@ -379,6 +379,9 @@ void main() {
         uint c = i < 193 ? 0 : (i - 193) / 129 + 1;
         int at = int(c == 0 ? i : (i - 193) % 129), row = c == 0 ? 129 : 65;
         ivec2 from = at < row ? ivec2(at - 1, -1) : ivec2(-1, at - row);
+        // Further on are tree blocks of this wave, and nothing that a block reads.
+        int side = 2 << (pc.ctbLog2 - (c == 0 ? 0 : 1));
+        if (from.x >= side || from.y >= side) continue;
         // Those outside the picture are not available, whatever is here.
         from = clamp(ivec2(treeBlock(c, x, y)) + from, ivec2(0), ivec2(planeSize(c)) - 1);
         edge[i] = sampleAt(c, from);
