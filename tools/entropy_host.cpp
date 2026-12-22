@@ -3,7 +3,7 @@
 // --dump` wrote. For debugging the shader, and to time the same parser on one CPU core.
 //
 //   tail -n +2 shader/h265_entropy.comp > h265_entropy.glsl
-//   g++ -O2 -std=c++17 -DSHADER='"h265_entropy.glsl"' tools/entropy_host.cpp -o h265_entropy_host
+//   g++ -O2 -std=c++17 -I. -DSHADER='"h265_entropy.glsl"' tools/entropy_host.cpp -o h265_entropy_host
 //   h265_entropy_host dump.bin
 #include <chrono>
 #include <cstdint>
