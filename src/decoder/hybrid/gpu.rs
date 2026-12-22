@@ -235,6 +235,8 @@ impl Drop for Passes {
 
 /// The commands of one submission and what its pictures need.
 pub struct Slot {
+    /// The uploads have a queue of their own, so that they run beside the submission before.
+    uploads: Commands,
     commands: Commands,
     own: Vec<Own>,
     passes: Arc<Passes>,
@@ -349,6 +351,7 @@ impl Slot {
     fn new(passes: Arc<Passes>) -> Result<Self> {
         let ctx = &passes.ctx;
         Ok(Self {
+            uploads: Commands::new(ctx, ctx.transfer_queue_family(), ctx.transfer_queue())?,
             commands: Commands::new(ctx, ctx.compute_queue_family(), ctx.compute_queue())?,
             own: Vec::new(),
             passes,
@@ -356,14 +359,16 @@ impl Slot {
     }
 
     pub fn wait(&self) -> Result<()> {
-        self.commands.wait()
+        self.commands.wait()?;
+        self.uploads.wait()
     }
     pub fn completed(&self) -> Result<bool> {
-        self.commands.completed()
+        Ok(self.commands.completed()? && self.uploads.completed()?)
     }
 
     /// Begin the commands of a submission.
     pub fn begin(&self) -> Result<()> {
+        self.uploads.begin()?;
         self.commands.begin()?;
         // The pictures before these, on the same queue, have written the samples they predict
         // from and are done with the regions they write.
@@ -400,16 +405,25 @@ impl Slot {
         let own = &mut self.own[index];
         let uploads: Vec<_> = uploads.into_iter().collect();
         let staged = uploads.iter().flat_map(|(_, parts)| parts);
-        let upload = Upload::reserve(&mut own.upload, ctx, staged.map(|p| p.len()).sum())?;
+        // Sizes vary from picture to picture, and to allocate takes longer than to upload.
+        let staged = staged.map(|p| p.len()).sum::<usize>().next_power_of_two();
+        let upload = Upload::reserve(&mut own.upload, ctx, staged)?;
         for (buffer, words) in own.buffers.iter_mut().zip(words) {
-            Buffer::reserve(buffer, ctx, words)?;
+            Buffer::reserve(buffer, ctx, words.next_power_of_two())?;
         }
         own.words = words;
-        let cmd = self.commands.cmd;
         let mut end = 0;
+        let mut copied = Vec::new();
         for (buffer, parts) in uploads {
             let buffer = own.buffers[buffer].as_ref().expect("reserved");
-            end = upload.stage_parts(cmd, end, parts, buffer);
+            end = upload.stage_parts(self.uploads.cmd, end, parts, buffer);
+            copied.push(
+                vk::BufferMemoryBarrier::default()
+                    .src_queue_family_index(ctx.transfer_queue_family())
+                    .dst_queue_family_index(ctx.compute_queue_family())
+                    .buffer(buffer.handle)
+                    .size(vk::WHOLE_SIZE),
+            );
         }
         own.describe(&pictures, planes);
         own.pictures = Some(pictures);
@@ -418,9 +432,18 @@ impl Slot {
             .iter()
             .map(|p| p.transition(undefined, general, vk::AccessFlags::empty(), WRITE))
             .collect();
-        let transfer = vk::PipelineStageFlags::TRANSFER;
-        let copied = vk::AccessFlags::TRANSFER_WRITE;
-        self.memory_barrier((transfer, copied), (COMPUTE, READ), &initial);
+        // The transfer queue releases the buffers and the compute queue acquires them. Between
+        // the two is the semaphore of `finish`, on every stage.
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        let write = vk::AccessFlags::TRANSFER_WRITE;
+        let release: Vec<_> = copied.iter().map(|b| b.src_access_mask(write)).collect();
+        let acquire: Vec<_> = copied.iter().map(|b| b.dst_access_mask(READ)).collect();
+        let none = vk::DependencyFlags::empty();
+        let (d, copies, cmd) = (ctx.device(), self.uploads.cmd, self.commands.cmd);
+        unsafe {
+            d.cmd_pipeline_barrier(copies, all, all, none, &[], &release, &[]);
+            d.cmd_pipeline_barrier(cmd, all, COMPUTE, none, &[], &acquire, &initial);
+        }
         self.select(index);
         Ok(())
     }
@@ -435,14 +458,13 @@ impl Slot {
 
     /// Let the dispatches from here on see and overwrite what those before wrote.
     pub fn barrier(&self) {
-        self.memory_barrier((COMPUTE, WRITE), (COMPUTE, READ | WRITE), &[]);
+        self.memory_barrier((COMPUTE, WRITE), (COMPUTE, READ | WRITE));
     }
 
     fn memory_barrier(
         &self,
         from: (vk::PipelineStageFlags, vk::AccessFlags),
         to: (vk::PipelineStageFlags, vk::AccessFlags),
-        images: &[vk::ImageMemoryBarrier],
     ) {
         let memory = vk::MemoryBarrier::default()
             .src_access_mask(from.1)
@@ -450,7 +472,7 @@ impl Slot {
         let none = vk::DependencyFlags::empty();
         let d = self.passes.ctx.device();
         let cmd = self.commands.cmd;
-        unsafe { d.cmd_pipeline_barrier(cmd, from.0, to.0, none, &[memory], &[], images) };
+        unsafe { d.cmd_pipeline_barrier(cmd, from.0, to.0, none, &[memory], &[], &[]) };
     }
 
     /// Set push constants from the byte `offset` on.
@@ -475,7 +497,13 @@ impl Slot {
     pub fn finish(&mut self) -> Result<TimelinePoint> {
         let all = vk::PipelineStageFlags::ALL_COMMANDS;
         let read = vk::AccessFlags::MEMORY_READ;
-        self.memory_barrier((COMPUTE, WRITE), (all, read), &[]);
-        self.commands.submit(None)
+        self.memory_barrier((COMPUTE, WRITE), (all, read));
+        let copied = self.uploads.submit(None)?;
+        let ready = self.commands.submit(Some(copied));
+        if ready.is_err() {
+            // The slot is used again.
+            self.uploads.wait()?;
+        }
+        ready
     }
 }
