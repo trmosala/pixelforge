@@ -303,7 +303,7 @@ impl<C: Codec> Drop for HybridDecoder<C> {
     fn drop(&mut self) {
         // The slots and planes must outlive their submissions.
         if let Err(error) = self.reset()
-            && !matches!(error, crate::error::PixelForgeError::DeviceLost)
+            && !self.running.iter().all(|(slot, _)| slot.released())
         {
             tracing::error!(%error, "retaining pending {} resources after failed GPU waits", C::NAME);
             std::mem::forget(std::mem::take(&mut self.running));

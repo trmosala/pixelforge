@@ -238,8 +238,8 @@ pub struct Slot {
     /// The uploads have a queue of their own, so that they run beside the submission before.
     uploads: Commands,
     commands: Commands,
-    /// Uploads may still run that could not be waited for: the slot can neither be used again
-    /// nor dropped.
+    /// After an error of `finish`, work may still run that could not be waited for: the slot
+    /// can neither be used again nor dropped.
     pub stuck: bool,
     own: Vec<Own>,
     passes: Arc<Passes>,
@@ -365,6 +365,12 @@ impl Slot {
     pub fn wait(&self) -> Result<()> {
         self.commands.wait()?;
         self.uploads.wait()
+    }
+    /// Wait, and whether nothing of the slot is in use. A wait that finds the device lost says
+    /// so as well as one that succeeds.
+    pub fn released(&self) -> bool {
+        let done = |c: &Commands| matches!(c.wait(), Ok(()) | Err(PixelForgeError::DeviceLost));
+        done(&self.commands) && done(&self.uploads)
     }
     pub fn completed(&self) -> Result<bool> {
         Ok(self.commands.completed()? && self.uploads.completed()?)
@@ -507,12 +513,15 @@ impl Slot {
         let all = vk::PipelineStageFlags::ALL_COMMANDS;
         let read = vk::AccessFlags::MEMORY_READ;
         self.memory_barrier((COMPUTE, WRITE), (all, read));
-        let copied = self.uploads.submit(None)?;
-        let ready = self.commands.submit(Some(copied));
-        if ready.is_err() {
-            // The slot is used again.
-            self.stuck = self.uploads.wait().is_err();
-        }
-        ready
+        let submitted = match self.uploads.submit(None) {
+            Ok(copied) => self
+                .commands
+                .submit(Some(copied))
+                .inspect_err(|_| self.stuck = self.uploads.wait().is_err()),
+            error => error,
+        };
+        // A submission that finds the device lost counts as pending.
+        self.stuck |= matches!(submitted, Err(PixelForgeError::DeviceLost));
+        submitted
     }
 }
