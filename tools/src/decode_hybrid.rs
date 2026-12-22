@@ -108,8 +108,7 @@ fn time(context: VideoContext, units: &[&[u8]], in_flight: NonZeroUsize) -> Resu
             decode_ms.push(ms(submitted, received));
             // By the first byte of its NAL units.
             let mut starts = units[token as usize].windows(4);
-            let key = starts.any(|w| w[..3] == [0, 0, 1] && is_key(w[3]));
-            if in_flight.get() == 1 && key {
+            if in_flight.get() == 1 && starts.any(|w| w[..3] == [0, 0, 1] && is_key(w[3])) {
                 key_ms.push(ms(submitted, end));
             }
             previous = end;
