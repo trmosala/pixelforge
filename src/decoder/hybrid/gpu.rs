@@ -56,6 +56,12 @@ impl Gpu {
         shared_memory: u32,
     ) -> Result<Self> {
         let limits = ctx.device_properties().limits;
+        if limits.max_per_stage_descriptor_storage_buffers < BINDINGS as u32 - 1 {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "{codec} hybrid decoder: {} storage buffers in a shader needed",
+                BINDINGS - 1
+            )));
+        }
         if limits.max_compute_shared_memory_size < shared_memory {
             return Err(PixelForgeError::NoSuitableDevice(format!(
                 "{codec} hybrid decoder: {shared_memory} bytes of compute shared memory needed"

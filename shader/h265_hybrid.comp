@@ -394,6 +394,8 @@ void main() {
         if (all(lessThan(at, planeSize(c)))) tile[i] = work[wordOf(c, at)];
     }
     for (uint i = lane; i < 128; i += gl_WorkGroupSize.x) sums[0][i] = 0;
+    // The samples go where the residual was read.
+    memoryBarrierBuffer();
     barrier();
     for (uint level = 0, odd = 0; level < levels; ++level, odd ^= 1) {
         uint counts = plan[level];

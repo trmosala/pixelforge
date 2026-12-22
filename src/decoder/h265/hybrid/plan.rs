@@ -7,7 +7,8 @@
 
 use super::slice::{BYPASS, INTRA, PCM, Transform};
 
-/// The passes' input from one substream.
+/// The passes' input from one substream. Places have twelve bits, for the 16,384 samples on a
+/// side that [`HybridDecoder`](super::HybridDecoder) takes at most.
 #[derive(Debug, Default)]
 pub struct Plan {
     /// The transform blocks with coefficients, by size from 4x4: [`RESIDUAL`] words each.
