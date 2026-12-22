@@ -2,6 +2,7 @@
 //! `spec_tables.rs`.
 
 use super::spec_tables::*;
+use crate::decoder::h265::{pps::Pps, sps::Sps};
 
 /// Context variables of a substream, each as its entry of [`STATES`], padded so that a `u8`
 /// always indexes them.
@@ -178,6 +179,41 @@ pub(super) fn chroma_qp(qp: i32, offset: i32, range: i32, chroma: u32) -> u8 {
         _ => index.min(51),
     };
     (qp + range) as u8
+}
+
+/// ScalingFactor (7.4.5) in raster order: the six lists of 4x4, of 8x8 and of 16x16 blocks,
+/// then those of 32x32 luma blocks, intra and inter.
+pub(super) fn scaling_factors(sps: &Sps, pps: &Pps) -> Vec<u32> {
+    const LISTS: [(usize, &[usize]); 4] = [
+        (4, &[0, 1, 2, 3, 4, 5]),
+        (8, &[0, 1, 2, 3, 4, 5]),
+        (16, &[0, 1, 2, 3, 4, 5]),
+        (32, &[0, 3]),
+    ];
+    let lists = pps.scaling_lists.as_ref().or(sps.scaling_lists.as_ref());
+    let Some(lists) = lists.filter(|_| sps.scaling_list_enabled_flag) else {
+        return vec![16; 6 * (16 + 64 + 256) + 2 * 1024];
+    };
+    let mut out = Vec::new();
+    for (size_id, (side, matrices)) in LISTS.into_iter().enumerate() {
+        // The lists of the larger blocks are those of 8x8 ones, stretched.
+        let coded = side.min(8);
+        let scan: [u8; 64] = scan_order(8, 0);
+        let scan = if coded == 4 { &SCAN[0][..] } else { &scan[..] };
+        for &matrix in matrices {
+            let mut square = [[0; 8]; 8];
+            for (&at, &factor) in scan.iter().zip(lists.list(size_id, matrix)) {
+                square[usize::from(at >> 4)][usize::from(at & 15)] = u32::from(factor);
+            }
+            let start = out.len();
+            let stretch = side / coded;
+            out.extend((0..side * side).map(|i| square[i / side / stretch][i % side / stretch]));
+            if side > 8 {
+                out[start] = lists.dc(size_id, matrix).into();
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

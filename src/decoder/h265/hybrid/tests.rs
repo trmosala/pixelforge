@@ -238,8 +238,8 @@ fn parse(
         if !dependent {
             let mut info = sequence_info(&sps, pps)?;
             info.qp = 26;
-            info.index = layout.slices;
-            layout.slices += 1;
+            info.index = layout.filters.len() as u32;
+            layout.filters.push(info.filter);
             layout.slice = Some((Arc::new(info), address));
         }
         layout.segment = Some(Segment {
@@ -248,7 +248,7 @@ fn parse(
             bytes: bytes.iter().map(Vec::as_slice).collect(),
         });
     }
-    let jobs = layout.finish()?.into_iter();
+    let jobs = layout.finish()?.1.into_iter();
     let jobs = jobs.map(|(setup, bytes)| (Substream::new(setup, true), bytes));
     pool.submit(jobs.collect()).wait()
 }

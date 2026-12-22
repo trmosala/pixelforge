@@ -14,12 +14,17 @@
 //! The module is public for this crate's own tests and tools. Its names and the layout of the
 //! symbols change with the decoder built on them.
 
+mod gpu;
+mod plan;
 mod slice;
 mod spec_tables;
 mod tables;
 #[cfg(test)]
 mod tests;
 
+pub use crate::decoder::hybrid::HybridFrame;
+pub use gpu::HybridDecoder;
+pub use plan::Plan;
 pub use slice::{
     BYPASS, INTRA, LEVEL_SHIFT, PCM, Prediction, Sao, SubstreamSymbols, Transform, TreeBlock,
 };
@@ -34,7 +39,9 @@ use crate::{
     decoder::parse_pool::{Pool, Ticket},
     error::{PixelForgeError, Result},
 };
-use slice::{ChromaOffsets, Kind, Pcm, Piece, Place, Row, Setup, SliceInfo, Substream};
+use slice::{
+    ChromaOffsets, Kind, Pcm, Piece, Place, Row, Setup, SliceFilter, SliceInfo, Substream,
+};
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
@@ -72,6 +79,13 @@ pub struct Picture {
     pub blocks: u32,
     /// In decoding order. Between them they hold every coding tree block once.
     pub substreams: Vec<SubstreamSymbols>,
+    /// Those its slices name. Later pictures may have others by the same number.
+    sps: Sps,
+    pps: Pps,
+    /// Of each slice.
+    filters: Vec<SliceFilter>,
+    /// Whether a slice is a P or B slice.
+    inter: bool,
 }
 
 impl Picture {
@@ -113,6 +127,16 @@ impl EntropyDecoder {
     /// caller bounds how many are [`pending`](Self::pending). After an error the picture is
     /// not queued and the ones before it are unharmed.
     pub fn submit(&mut self, access_unit: &[u8]) -> Result<()> {
+        self.submit_if(access_unit, |_| Ok(()))
+    }
+
+    /// [`submit`](Self::submit), where `admit` can still refuse the picture, whose substreams
+    /// are to come.
+    fn submit_if(
+        &mut self,
+        access_unit: &[u8],
+        admit: impl FnOnce(&Picture) -> Result<()>,
+    ) -> Result<()> {
         let mut layout: Option<Layout> = None;
         for nal in parser::iter_nal_units(access_unit) {
             if nal.header.layer_id != 0 {
@@ -141,14 +165,9 @@ impl EntropyDecoder {
             }
         }
         let layout = layout.ok_or_else(|| invalid("an access unit without a slice"))?;
-        let picture = Picture {
-            key: layout.nal_type.is_irap(),
-            width: layout.sps.pic_width_in_luma_samples,
-            height: layout.sps.pic_height_in_luma_samples,
-            blocks: layout.blocks,
-            substreams: Vec::new(),
-        };
-        let jobs = layout.finish()?.into_iter().map(|(setup, bytes)| {
+        let (picture, substreams) = layout.finish()?;
+        admit(&picture)?;
+        let jobs = substreams.into_iter().map(|(setup, bytes)| {
             let job = Substream::new(setup, self.checked);
             (job, bytes)
         });
@@ -160,6 +179,12 @@ impl EntropyDecoder {
     /// Pictures queued and not received.
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Whether [`receive`](Self::receive) would return the oldest queued picture at once.
+    fn ready(&mut self) -> bool {
+        let oldest = self.pending.front_mut();
+        oldest.is_some_and(|(_, ticket)| ticket.ready())
     }
 
     /// Wait for the oldest queued picture. None when nothing is queued.
@@ -267,7 +292,9 @@ struct Layout<'a> {
     /// The independent slice segment that the dependent ones after it take the rest of their
     /// header from, and SliceAddrRs.
     slice: Option<(Arc<SliceInfo>, u32)>,
-    slices: u32,
+    /// Of each slice so far.
+    filters: Vec<SliceFilter>,
+    inter: bool,
     /// The slice segment before the next one: CtbAddrInTs, and its bytes from each entry point
     /// on.
     segment: Option<Segment<'a>>,
@@ -291,7 +318,8 @@ impl<'a> Layout<'a> {
             wavefront: pps.entropy_coding_sync_enabled_flag,
             tiles: tiles(&sps, &pps)?,
             slice: None,
-            slices: 0,
+            filters: Vec::new(),
+            inter: false,
             segment: None,
             substreams: Vec::new(),
             edges: (0..blocks).map(|_| AtomicU32::new(0)).collect(),
@@ -326,9 +354,16 @@ impl<'a> Layout<'a> {
         let (_, [.., first]) = self.find(header.slice_segment_address);
         self.lay_out(first)?;
         if !header.dependent_slice_segment_flag {
-            let info = slice_info(&mut r, &header, &self.sps, &self.pps, self.slices)?;
+            let info = slice_info(
+                &mut r,
+                &header,
+                &self.sps,
+                &self.pps,
+                self.filters.len() as u32,
+            )?;
+            self.filters.push(info.filter);
             self.slice = Some((Arc::new(info), header.slice_segment_address));
-            self.slices += 1;
+            self.inter |= header.slice_type != SliceType::I;
         } else if self.slice.is_none() {
             return Err(invalid("it starts with a dependent slice segment"));
         }
@@ -460,9 +495,21 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<Laid<'a>>> {
+    /// The picture without its symbols, and what is to be parsed for them.
+    fn finish(mut self) -> Result<(Picture, Vec<Laid<'a>>)> {
         self.lay_out(self.blocks)?;
-        Ok(self.substreams)
+        let picture = Picture {
+            key: self.nal_type.is_irap(),
+            width: self.sps.pic_width_in_luma_samples,
+            height: self.sps.pic_height_in_luma_samples,
+            blocks: self.blocks,
+            substreams: Vec::new(),
+            sps: self.sps,
+            pps: self.pps,
+            filters: self.filters,
+            inter: self.inter,
+        };
+        Ok((picture, self.substreams))
     }
 }
 
@@ -569,17 +616,22 @@ fn slice_info(
             lists: [extension.cb_qp_offset_list, extension.cr_qp_offset_list],
         });
     }
-    let mut deblocking_disabled = pps.pps_deblocking_filter_disabled_flag;
+    let filter = &mut info.filter;
+    *filter = SliceFilter {
+        deblock: !pps.pps_deblocking_filter_disabled_flag,
+        offsets: [pps.pps_beta_offset_div2, pps.pps_tc_offset_div2].map(i32::from),
+        across: pps.pps_loop_filter_across_slices_enabled_flag,
+    };
     if pps.deblocking_filter_override_enabled_flag && r.flag()? {
-        deblocking_disabled = r.flag()?;
-        if !deblocking_disabled {
-            let (_beta, _tc) = (r.se()?, r.se()?);
+        filter.deblock = !r.flag()?;
+        if filter.deblock {
+            for offset in &mut filter.offsets {
+                *offset = r.se_range(-6, 6, "slice_beta_offset_div2 or slice_tc_offset_div2")?;
+            }
         }
     }
-    if pps.pps_loop_filter_across_slices_enabled_flag
-        && (info.sao != [false; 2] || !deblocking_disabled)
-    {
-        r.flag()?;
+    if filter.across && (info.sao != [false; 2] || filter.deblock) {
+        filter.across = r.flag()?;
     }
     Ok(info)
 }
@@ -623,6 +675,13 @@ fn sequence_info(sps: &Sps, pps: &Pps) -> Result<SliceInfo> {
         return Err(invalid("block sizes that no picture can have"));
     }
     let depths = [sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8];
+    let scales = [
+        tools.log2_sao_offset_scale_luma,
+        tools.log2_sao_offset_scale_chroma,
+    ];
+    if (0..2).any(|c| scales[c] > depths[c].saturating_sub(2)) {
+        return Err(invalid("sample adaptive offsets that are scaled too far"));
+    }
     let mut pcm = None;
     if sps.pcm_enabled_flag {
         let min = u32::from(sps.log2_min_pcm_luma_coding_block_size_minus3) + 3;
@@ -674,5 +733,7 @@ fn sequence_info(sps: &Sps, pps: &Pps) -> Result<SliceInfo> {
         qp_group_log2: ctb_log2 - u32::from(pps.diff_cu_qp_delta_depth),
         chroma_offsets: None,
         pcm,
+        pcm_unfiltered: sps.pcm_loop_filter_disabled_flag,
+        filter: SliceFilter::default(),
     })
 }

@@ -9,6 +9,7 @@
 //! spike (`strand-hevc-entropy-spike`, `shader/h265_entropy.comp`) does, so that the two can
 //! be compared. It costs time and is off when decoding.
 
+use super::plan::{Around, Plan, Planner, Shape};
 use super::spec_tables::{CHROMA_422_MODE, context as ctx};
 use super::tables::{self, Contexts, PLACES, POSITION, SIGNIFICANT, STATES, SUB_BLOCKS};
 use crate::{
@@ -123,6 +124,8 @@ pub struct SubstreamSymbols {
     /// Of the inter coding units.
     pub predictions: Vec<Prediction>,
     pub coefficients: Vec<u32>,
+    /// What the GPU passes read. Empty with `CHECK`.
+    pub plan: Plan,
     /// Bins decoded, the hash of the syntax elements but the coefficients, and a sum over
     /// the coefficients that does not depend on their order. Zero without `CHECK`.
     pub bins: u64,
@@ -198,6 +201,33 @@ pub(super) struct SliceInfo {
     pub qp_group_log2: u32,
     pub chroma_offsets: Option<ChromaOffsets>,
     pub pcm: Option<Pcm>,
+    /// pcm_loop_filter_disabled_flag.
+    pub pcm_unfiltered: bool,
+    pub filter: SliceFilter,
+}
+
+/// What the in-loop filters need of a slice header.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SliceFilter {
+    /// slice_deblocking_filter_disabled_flag is 0.
+    pub deblock: bool,
+    /// slice_beta_offset_div2 and slice_tc_offset_div2.
+    pub offsets: [i32; 2],
+    /// slice_loop_filter_across_slices_enabled_flag.
+    pub across: bool,
+}
+
+impl SliceInfo {
+    fn shape(&self) -> Shape {
+        let depth = self.qp_range.map(|range| 8 + range as u32 / 6);
+        let pcm = self.pcm.map_or(depth, |pcm| pcm.bit_depth);
+        Shape {
+            chroma: self.chroma,
+            ctb_log2: self.ctb_log2,
+            pcm_shift: [0, 1].map(|c| depth[c].saturating_sub(pcm[c])),
+            pcm_unfiltered: self.pcm_unfiltered,
+        }
+    }
 }
 
 /// The bytes of one slice segment in a substream.
@@ -520,6 +550,8 @@ pub(super) struct Parser<const CHECK: bool> {
     offset_coded: bool,
     chroma_qp: [u8; 2],
     unit: Unit,
+    planner: Planner,
+    shape: Shape,
 }
 
 /// `DC` prediction, which a neighbour without an intra mode counts as.
@@ -531,6 +563,7 @@ const N_BY_N: u8 = 3;
 impl<const CHECK: bool> Parser<CHECK> {
     fn new(setup: Setup) -> Self {
         let qp = setup.info.qp;
+        let shape = setup.info.shape();
         Self {
             info: setup.info,
             place: setup.place,
@@ -560,6 +593,8 @@ impl<const CHECK: bool> Parser<CHECK> {
             offset_coded: false,
             chroma_qp: [0; 2],
             unit: Unit::default(),
+            planner: Planner::default(),
+            shape,
         }
     }
 
@@ -1545,6 +1580,18 @@ impl<const CHECK: bool> Parser<CHECK> {
         self.symbols.tree_blocks.push(block);
         let log2_size = self.info.ctb_log2;
         self.quadtree(x << log2_size, y << log2_size, log2_size);
+        if !CHECK && self.failure.is_none() {
+            let above = |x| y > top && (y - 1 > slice.1 || y - 1 == slice.1 && x >= slice.0);
+            let around = Around {
+                left,
+                above: up,
+                above_left: x > columns.0 && above(x - 1),
+                above_right: x + 1 < columns.1 && above(x + 1),
+            };
+            let units = &self.symbols.transforms[block.first_transform as usize..];
+            self.planner
+                .tree_block(units, around, self.shape, &mut self.symbols.plan);
+        }
         self.edges[address as usize].store(self.upper, Ordering::Relaxed);
     }
 
@@ -1614,6 +1661,7 @@ impl<const CHECK: bool> Parser<CHECK> {
         self.symbols.transforms.clear();
         self.symbols.predictions.clear();
         self.symbols.coefficients.clear();
+        self.symbols.plan.clear();
         self.symbols.checksum = 0;
         self.symbols.coefficient_sum = 0;
     }
