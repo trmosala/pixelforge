@@ -415,6 +415,16 @@ fn long_gop_matches_ffmpeg() -> TestResult {
         std::fs::remove_file(&path)?;
         assert_eq!(result?, 20, "{name}");
     }
+    // A conformance window with a left and a top offset, which x265 does not write.
+    let path = long_gop("422-10-window", "322x202:8", "yuv422p10le", "bframes=3")?;
+    let window = path.replace(".265", "-cropped.265");
+    let filter = "hevc_metadata=crop_left=6:crop_top=5:crop_right=10:crop_bottom=3";
+    #[rustfmt::skip]
+    ffmpeg(&["-i", &path, "-c", "copy", "-bsf:v", filter, "-f", "hevc", "-y", &window])?;
+    let result = matches(&mut decoder, "422-10-window", &window, true);
+    std::fs::remove_file(&path)?;
+    std::fs::remove_file(&window)?;
+    assert_eq!(result?, 20);
     // Hand-made ones of I_PCM: make_pcm_fixtures.py.
     let path = "tests/data/h265_hybrid/pcm_inner_edge.265";
     let path = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
