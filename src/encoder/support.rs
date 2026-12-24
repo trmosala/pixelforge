@@ -4,7 +4,7 @@ use super::bframes::{BFrameSupport, av1_support, h264_support, h265_support};
 use super::codec::query_video_capabilities;
 use super::profile::{av1_profile, h264_profile_idc, h265_profile_idc};
 use super::rgb::rgb_conversion_profile;
-use super::{BitDepth, ChromaFormat, Codec};
+use super::{BitDepth, ChromaFormat, Codec, Dimensions};
 use crate::vulkan::VideoContext;
 use ash::vk;
 use ash::vk::TaggedStructure;
@@ -17,6 +17,8 @@ pub(crate) struct ProfileCaps {
     pub b_frames: BFrameSupport,
     /// `VkVideoEncodeCapabilitiesKHR::maxQualityLevels`.
     pub max_quality_levels: u32,
+    /// `VkVideoCapabilitiesKHR::maxCodedExtent`.
+    pub max_coded_extent: vk::Extent2D,
 }
 
 /// Why [`VideoContext::query_encode_profile`] has no answer to give.
@@ -102,6 +104,31 @@ impl VideoContext {
         .unwrap_or(0)
     }
 
+    /// The largest frame the device encodes for `codec` in the given chroma
+    /// format and bit depth, or `None` where it cannot encode the profile.
+    /// A smaller frame than the device's least is padded, so there is no
+    /// least size to ask for.
+    pub fn max_encode_dimensions(
+        &self,
+        codec: Codec,
+        chroma_format: ChromaFormat,
+        bit_depth: BitDepth,
+    ) -> Option<Dimensions> {
+        if !self.supports_encode(codec) {
+            return None;
+        }
+        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+            Dimensions {
+                width: caps.max_coded_extent.width,
+                height: caps.max_coded_extent.height,
+            }
+        });
+        report(
+            &format!("{codec:?} largest frame {chroma_format:?} {bit_depth:?}"),
+            result,
+        )
+    }
+
     /// Build the profile an encoder would request for `codec`, `chroma_format`
     /// and `bit_depth`, ask the driver for its capabilities, and on success
     /// hand the profile to `then` for any further query about it.
@@ -156,10 +183,12 @@ impl VideoContext {
                 match query_video_capabilities(self, &profile_info, &mut caps) {
                     vk::Result::SUCCESS => {
                         let max_active = caps.max_active_reference_pictures;
+                        let max_coded_extent = caps.max_coded_extent;
                         let vendor_id = self.device_properties().vendor_id;
                         let caps = ProfileCaps {
                             b_frames: $b_frames(vendor_id, &codec_caps, max_active),
                             max_quality_levels: encode_caps.max_quality_levels,
+                            max_coded_extent,
                         };
                         Ok(then(&profile_info, caps))
                     }

@@ -112,6 +112,7 @@ impl Av1 {
                 config.dimensions.height,
                 av1_caps.coded_picture_alignment,
             ),
+            max_level: av1_caps.max_level,
         };
         debug!(
             "AV1 coded picture alignment {}x{}: frames are coded at {}x{}",

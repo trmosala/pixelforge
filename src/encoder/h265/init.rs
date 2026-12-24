@@ -88,6 +88,7 @@ impl H265 {
             active_reference_count,
             b_l0_reference_count,
             profile_idc,
+            max_level_idc: h265_caps.max_level_idc,
         };
 
         let mut encoder = CodecEncoder { common, codec };

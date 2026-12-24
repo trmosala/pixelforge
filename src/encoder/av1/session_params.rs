@@ -1,6 +1,6 @@
 //! AV1 sequence-header generation and OBU retrieval.
 
-use super::Av1;
+use super::{Av1, level};
 
 use crate::encoder::codec::EncoderCommon;
 use crate::encoder::resources::get_encoded_session_params;
@@ -138,6 +138,7 @@ impl Av1 {
             num_units_in_decoding_tick: 0,
         };
 
+        let level = self.level(common);
         let operating_point = ash::vk::native::StdVideoEncodeAV1OperatingPointInfo {
             flags: ash::vk::native::StdVideoEncodeAV1OperatingPointInfoFlags {
                 _bitfield_align_1: [],
@@ -147,8 +148,8 @@ impl Av1 {
                     ),
             },
             operating_point_idc: 0,
-            seq_level_idx: 5, // Level 3.1
-            seq_tier: 0,
+            seq_level_idx: level.idx as u8,
+            seq_tier: u8::from(level.is_high_tier),
             initial_display_delay_minus_1: 0,
             decoder_buffer_delay: 0,
             encoder_buffer_delay: 0,
@@ -172,6 +173,35 @@ impl Av1 {
                 .video_queue_fn
                 .create_video_session_parameters(&session_params_create_info, None)
                 .map_err(PixelForgeError::vk("vkCreateVideoSessionParametersKHR"))
+        }
+    }
+
+    /// The level and tier of the stream: the lowest from level 3.1 that allow
+    /// its size, frame rate and peak bitrate, and at most the highest level
+    /// the device has.
+    fn level(&self, common: &EncoderCommon) -> level::Level {
+        let config = &common.config;
+        let needed = level::level_for(&level::Needs {
+            width: self.coded_size.width,
+            height: self.coded_size.height,
+            frame_rate: config.frame_rate.rounded_up(),
+            max_bitrate: config.rate_control.peak_bitrate(),
+            bitrate_factor: match config.chroma_format {
+                ChromaFormat::Yuv420 => 1,
+                _ => 2,
+            },
+        });
+        if needed.idx > self.max_level {
+            tracing::warn!(
+                "AV1: the stream needs level {} (as StdVideoAV1Level), and the device encodes \
+                 up to {}, so the stream says that",
+                needed.idx,
+                self.max_level
+            );
+        }
+        level::Level {
+            idx: needed.idx.min(self.max_level),
+            ..needed
         }
     }
 

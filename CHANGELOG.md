@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `DecodedFrame::offset_x` and `offset_y`: where the visible picture starts in the frame's image, in luma samples. H.265 streams whose conformance window has a left or top offset decode, and are no longer `Unsupported`. A consumer reads `width` x `height` from that offset; `YuvDownloader` does. Checked against ffmpeg at 4:2:0 8- and 10-bit and 4:4:4 10-bit on an RTX 4080 SUPER (NVIDIA 620.73.04).
 - **Breaking:** Add `PixelForgeError::UnsupportedExtension`. H.265 streams with a multi-layer, 3D or screen content extension return it instead of `Unsupported`, so a caller can tell an extension the decoder lacks from a profile, layout or depth it lacks.
 - Add `StreamDescription::unsupported_extension`: the H.265 extensions the described parameter sets carry and the decoder does not implement, so a caller can refuse such a stream before it chooses a decoder.
+- Add `VideoContext::max_encode_dimensions`: the largest frame the device encodes for a codec, chroma format and bit depth.
 - Add `VideoContext::lock_submissions`, to hold while the host submits work that waits on one of the context's timeline points. NVIDIA 620.73.04 loses the device when that submission and a decoder's own run at once on two threads.
 
 ### Changed
@@ -32,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- AV1 streams carry the level and tier that their size, frame rate and peak bitrate need. Every stream said level 3.1, which ends at 1,065,024 pixels and 31,950,720 a second, so a strict decoder could refuse 1080p or 720p60.
+- H.265 streams carry the level and tier they need, from level 4.1. Every stream said level 5.1, which is too low above 4096x2176 or 60 frames per second and too high for a decoder that stops at 1080p.
 - Weight DNxHR HQX (compression ID 1271) with the 1235 tables, as FFmpeg's decoder does since 8.1.4 and 9.0.3 (FFmpeg a598cc9). It used the 1241 tables, as FFmpeg did before.
 - A device pixelforge creates enables the decode extension of every codec it decodes. Only `VK_KHR_video_decode_h264` was enabled.
 - Reject H.265 streams with multi-layer, 3D or screen content PPS extensions. They decoded to the wrong pictures.

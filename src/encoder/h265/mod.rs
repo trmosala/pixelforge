@@ -5,6 +5,7 @@
 //! (`record`), and its VPS/SPS/PPS generation (`session_params`).
 
 mod init;
+mod level;
 mod record;
 mod session_params;
 
@@ -40,6 +41,8 @@ pub(crate) struct H265 {
     /// predicts from one shown after it.
     b_l0_reference_count: u32,
     profile_idc: u32,
+    /// The highest level the device encodes for this profile.
+    max_level_idc: ash::vk::native::StdVideoH265LevelIdc,
 }
 
 /// The picture type of the frame `plan`.

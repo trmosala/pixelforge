@@ -1,6 +1,6 @@
 //! H.265 parameter-set generation: VPS/SPS/PPS construction and header retrieval.
 
-use super::H265;
+use super::{H265, level};
 
 use crate::encoder::codec::EncoderCommon;
 use crate::encoder::resources::get_encoded_session_params;
@@ -41,16 +41,21 @@ impl H265 {
             (common.aligned_height - config.dimensions.height) / sub_height_c;
         let conformance_window_flag = conf_win_right_offset > 0 || conf_win_bottom_offset > 0;
 
+        let level = self.level(common);
         let profile_tier_level = ash::vk::native::StdVideoH265ProfileTierLevel {
             flags: ash::vk::native::StdVideoH265ProfileTierLevelFlags {
                 _bitfield_align_1: [],
                 _bitfield_1: ash::vk::native::StdVideoH265ProfileTierLevelFlags::new_bitfield_1(
-                    0, 1, 0, 0, 1,
+                    u32::from(level.is_high_tier),
+                    1,
+                    0,
+                    0,
+                    1,
                 ),
                 __bindgen_padding_0: [0; 3],
             },
             general_profile_idc: self.profile_idc(),
-            general_level_idc: ash::vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_1,
+            general_level_idc: level.idc,
         };
 
         let dec_pic_buf_mgr = ash::vk::native::StdVideoH265DecPicBufMgr {
@@ -367,6 +372,38 @@ impl H265 {
             ));
         }
         Ok(session_params)
+    }
+
+    /// The level and tier of the stream: the lowest from level 4.1 that allow
+    /// its size, frame rate, DPB and peak bitrate, and at most the highest
+    /// level the device has.
+    fn level(&self, common: &EncoderCommon) -> level::Level {
+        let config = &common.config;
+        let needed = level::level_for(&level::Needs {
+            width: common.aligned_width,
+            height: common.aligned_height,
+            frame_rate: config.frame_rate.rounded_up(),
+            dpb_pictures: common.dpb_slot_count as u64,
+            max_bitrate: config.rate_control.peak_bitrate(),
+            // Table A.10. The 4:4:4 profiles are Range Extensions ones.
+            bitrate_factor: match (config.chroma_format, config.bit_depth) {
+                (ChromaFormat::Yuv444, BitDepth::Eight) => 2000,
+                (ChromaFormat::Yuv444, _) => 2500,
+                _ => 1000,
+            },
+        });
+        if needed.idc > self.max_level_idc {
+            tracing::warn!(
+                "H.265: the stream needs level {} (as StdVideoH265LevelIdc), and the device \
+                 encodes up to {}, so the stream says that",
+                needed.idc,
+                self.max_level_idc
+            );
+        }
+        level::Level {
+            idc: needed.idc.min(self.max_level_idc),
+            ..needed
+        }
     }
 
     /// Retrieve the encoded VPS/SPS/PPS NAL units to prepend to an IDR frame.

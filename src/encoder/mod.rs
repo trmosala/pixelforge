@@ -172,6 +172,16 @@ impl RateControl {
         }
     }
 
+    /// The peak in bits per second, or 0 where none is set (a constant
+    /// quantizer).
+    pub(crate) fn peak_bitrate(&self) -> u64 {
+        match *self {
+            Self::Cqp { .. } => 0,
+            Self::Cbr { bitrate } => u64::from(bitrate),
+            Self::Vbr { max, .. } => u64::from(max),
+        }
+    }
+
     /// Why this cannot be used for `codec`, if it cannot.
     pub(crate) fn check(&self, codec: Codec) -> crate::error::Result<()> {
         let invalid = |reason: String| Err(crate::error::PixelForgeError::InvalidInput(reason));
@@ -332,6 +342,13 @@ pub struct FrameRate {
     pub numerator: u32,
     /// Seconds.
     pub denominator: u32,
+}
+
+impl FrameRate {
+    /// Whole frames per second, for the limits of a level.
+    pub(crate) fn rounded_up(self) -> u32 {
+        self.numerator.div_ceil(self.denominator.max(1))
+    }
 }
 
 /// What the stream says about its colours: for an RGB source, also what the
