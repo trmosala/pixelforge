@@ -467,6 +467,7 @@ pub use decoder::{
 };
 #[cfg(feature = "dmabuf")]
 pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, DmaBufPlane};
+pub use encoder::support::EncodeDimensions;
 pub use encoder::{
     BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, Codec, ColorDescription, Dimensions,
     EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint, EncodedPacket, Encoder,

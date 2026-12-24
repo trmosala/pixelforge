@@ -24,12 +24,13 @@ use crate::encoder::pipeline::{
 };
 use crate::encoder::profile::EncodeProfile;
 use crate::encoder::resources::{
-    EncoderTeardown, UploadParams, align_up, allocate_session_memory, create_command_resources,
-    create_dpb_images, destroy_encoder_resources, end_timestamp, get_video_format, lcm,
-    query_supported_video_formats, record_post_encode_dpb_barrier, reset_start_timestamp,
-    upload_image_to_input,
+    EncoderTeardown, UploadParams, align_up, allocate_session_memory, bitstream_buffer_size,
+    create_command_resources, create_dpb_images, destroy_encoder_resources, end_timestamp,
+    get_video_format, lcm, query_supported_video_formats, record_post_encode_dpb_barrier,
+    reset_start_timestamp, upload_image_to_input,
 };
 use crate::encoder::rgb::RgbConversionCaps;
+use crate::encoder::support::least_frame;
 use crate::encoder::{
     BFrameSupport, ColorDescription, EncodeConfig, EncodedPacket, EncodedPacketStats, FrameType,
     RateControl, StreamColor,
@@ -1136,7 +1137,6 @@ pub(crate) struct CommonInitRequest<'a> {
     /// How many references one frame may predict from, from the codec's own
     /// capabilities (`maxPPictureL0ReferenceCount`, `maxSingleReferenceCount`).
     pub max_frame_references: usize,
-    pub bitstream_buffer_size: usize,
     /// Whether the codec can use a layered DPB image when the driver lacks
     /// `SEPARATE_REFERENCE_IMAGES` (H.264/H.265 yes; AV1 no).
     pub allow_layered_dpb: bool,
@@ -1170,6 +1170,7 @@ pub(crate) struct DeviceVideoCaps {
     pub max_coded_extent: vk::Extent2D,
     pub max_dpb_slots: u32,
     pub max_active_reference_pictures: u32,
+    pub min_bitstream_buffer_size_alignment: u64,
     pub flags: vk::VideoCapabilityFlagsKHR,
     pub std_header_version: vk::ExtensionProperties,
 }
@@ -1234,6 +1235,7 @@ pub(crate) fn query_video_caps(
         max_coded_extent: capabilities.max_coded_extent,
         max_dpb_slots: capabilities.max_dpb_slots,
         max_active_reference_pictures: capabilities.max_active_reference_pictures,
+        min_bitstream_buffer_size_alignment: capabilities.min_bitstream_buffer_size_alignment,
         flags: capabilities.flags,
         std_header_version: capabilities.std_header_version,
     })
@@ -1257,6 +1259,19 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     // capability struct, required by the driver) via [`query_video_caps`].
     let capabilities = req.caps;
     check_b_frame_support(config, req.b_frame_support)?;
+
+    // Rather than fail in the driver, or lose the device.
+    let least = least_frame(
+        config.codec,
+        context.device_properties().vendor_id,
+        capabilities.min_coded_extent,
+    );
+    if width < least.width || height < least.height {
+        return Err(PixelForgeError::InvalidInput(format!(
+            "Requested frame {width}x{height} is smaller than the device's least of {}x{} for this profile",
+            least.width, least.height
+        )));
+    }
 
     // Align the coded extent to lcm(codec block size, device granularity), then
     // clamp up to the device minimum and re-align.
@@ -1499,7 +1514,10 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
         rgb_input: req.rgb_input.is_some(),
         chroma_format: config.chroma_format,
         bit_depth: config.bit_depth,
-        bitstream_buffer_size: req.bitstream_buffer_size,
+        bitstream_buffer_size: bitstream_buffer_size(
+            config,
+            capabilities.min_bitstream_buffer_size_alignment,
+        ),
         profile_info,
         command_pool: cmd.command_pool,
         held_frames: config.b_frames as usize,

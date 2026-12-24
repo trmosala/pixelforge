@@ -24,9 +24,6 @@ use crate::error::{PixelForgeError, Result};
 use ash::vk;
 use references::{FrameReferences, bidirectional_references, show_existing_frame};
 
-/// Minimum bitstream buffer size.
-const MIN_BITSTREAM_BUFFER_SIZE: usize = 2 * 1024 * 1024;
-
 /// AV1 superblock size in pixels (64x64, matching use_128x128_superblock=0).
 pub const SUPERBLOCK_SIZE: u32 = 64;
 
@@ -68,7 +65,7 @@ pub(crate) struct Av1 {
 /// of `width` x `height`. The Vulkan spec lets the implementation enlarge the
 /// coded frame to its alignment; the render size still crops to the display
 /// size. An alignment of zero is treated as the AV1 minimum of 8.
-fn coded_size(width: u32, height: u32, alignment: vk::Extent2D) -> vk::Extent2D {
+pub(crate) fn coded_size(width: u32, height: u32, alignment: vk::Extent2D) -> vk::Extent2D {
     let align = |value: u32, unit: u32| value.div_ceil(unit.max(1)) * unit.max(1);
     vk::Extent2D {
         width: align(width, alignment.width.max(8)),

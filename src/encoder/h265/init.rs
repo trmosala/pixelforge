@@ -8,7 +8,6 @@ use crate::encoder::codec::{
 };
 use crate::encoder::profile::EncodeProfile;
 use crate::encoder::profile::h265_profile_idc;
-use crate::encoder::resources::MIN_BITSTREAM_BUFFER_SIZE;
 use crate::encoder::rgb::RgbConversionCaps;
 use crate::error::{PixelForgeError, Result};
 use crate::vulkan::VideoContext;
@@ -54,10 +53,6 @@ impl H265 {
         check_quality_level(&config, encode_caps.max_quality_levels)?;
         let rgb_caps = rgb_input.map(|_| RgbConversionCaps::from(&rgb_caps));
 
-        // Scale the bitstream buffer by resolution so a single frame can't overflow (matches AV1).
-        let bitstream_buffer_size = MIN_BITSTREAM_BUFFER_SIZE
-            .max(config.dimensions.width as usize * config.dimensions.height as usize);
-
         let init = build_encoder_common(CommonInitRequest {
             context: &context,
             config: &config,
@@ -67,7 +62,6 @@ impl H265 {
             align_unit: CTB_SIZE,
             max_reference_window: 15,
             max_frame_references: h265_caps.max_p_picture_l0_reference_count as usize,
-            bitstream_buffer_size,
             allow_layered_dpb: true,
             rgb_caps,
             b_frame_support: crate::encoder::bframes::h265_support(

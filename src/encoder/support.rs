@@ -1,5 +1,6 @@
 //! Device support queries for encode formats.
 
+use super::av1::coded_size;
 use super::bframes::{BFrameSupport, av1_support, h264_support, h265_support};
 use super::codec::query_video_capabilities;
 use super::profile::{av1_profile, h264_profile_idc, h265_profile_idc};
@@ -17,8 +18,66 @@ pub(crate) struct ProfileCaps {
     pub b_frames: BFrameSupport,
     /// `VkVideoEncodeCapabilitiesKHR::maxQualityLevels`.
     pub max_quality_levels: u32,
-    /// `VkVideoCapabilitiesKHR::maxCodedExtent`.
-    pub max_coded_extent: vk::Extent2D,
+    /// The sizes of a frame, by the rules the encoder checks itself.
+    pub dimensions: EncodeDimensions,
+}
+
+/// The frame sizes a device encodes, from
+/// [`VideoContext::encode_dimensions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeDimensions {
+    /// The smallest frame.
+    pub min: Dimensions,
+    /// The largest frame.
+    pub max: Dimensions,
+    /// The sides of a frame that the stream says exactly are multiples of
+    /// these. H.264 and H.265 streams crop to any size that the chroma format
+    /// has. An AV1 stream cannot crop: another size is coded larger, and only
+    /// the render size, which decoders tend to ignore, says the asked one.
+    pub step: Dimensions,
+}
+
+impl From<vk::Extent2D> for Dimensions {
+    fn from(extent: vk::Extent2D) -> Self {
+        Self {
+            width: extent.width,
+            height: extent.height,
+        }
+    }
+}
+
+/// The smallest frame that can be encoded on a device with this least coded
+/// extent.
+///
+/// The encoder pads a smaller frame than that extent and crops the padding in
+/// the stream. An AV1 stream cannot crop, and NVIDIA 620.85.02 loses the device
+/// on an H.264 stream that crops below the extent.
+pub(crate) fn least_frame(
+    codec: Codec,
+    vendor_id: u32,
+    min_coded_extent: vk::Extent2D,
+) -> Dimensions {
+    const NVIDIA: u32 = 0x10de;
+    match codec {
+        Codec::AV1 => min_coded_extent.into(),
+        Codec::H264 if vendor_id == NVIDIA => min_coded_extent.into(),
+        _ => Dimensions {
+            width: 1,
+            height: 1,
+        },
+    }
+}
+
+/// H.264 and H.265 frames have any size, see [`EncodeDimensions::step`].
+fn any_size<T>(_: &T) -> Dimensions {
+    Dimensions {
+        width: 1,
+        height: 1,
+    }
+}
+
+fn av1_step(caps: &vk::VideoEncodeAV1CapabilitiesKHR<'_>) -> Dimensions {
+    coded_size(1, 1, caps.coded_picture_alignment).into()
 }
 
 /// Why [`VideoContext::query_encode_profile`] has no answer to give.
@@ -104,27 +163,22 @@ impl VideoContext {
         .unwrap_or(0)
     }
 
-    /// The largest frame the device encodes for `codec` in the given chroma
-    /// format and bit depth, or `None` where it cannot encode the profile.
-    /// A smaller frame than the device's least is padded, so there is no
-    /// least size to ask for.
-    pub fn max_encode_dimensions(
+    /// The frame sizes the device encodes for `codec` in the given chroma format
+    /// and bit depth, or `None` where it cannot encode the profile.
+    pub fn encode_dimensions(
         &self,
         codec: Codec,
         chroma_format: ChromaFormat,
         bit_depth: BitDepth,
-    ) -> Option<Dimensions> {
+    ) -> Option<EncodeDimensions> {
         if !self.supports_encode(codec) {
             return None;
         }
         let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
-            Dimensions {
-                width: caps.max_coded_extent.width,
-                height: caps.max_coded_extent.height,
-            }
+            caps.dimensions
         });
         report(
-            &format!("{codec:?} largest frame {chroma_format:?} {bit_depth:?}"),
+            &format!("{codec:?} frame sizes {chroma_format:?} {bit_depth:?}"),
             result,
         )
     }
@@ -167,7 +221,7 @@ impl VideoContext {
         // Each arm keeps its profile and capability structs alive across the
         // calls that use them.
         macro_rules! query {
-            ($operation:expr, $profile:expr, $codec_caps:expr, $b_frames:expr) => {{
+            ($operation:expr, $profile:expr, $codec_caps:expr, $b_frames:expr, $step:expr) => {{
                 let mut profile = $profile;
                 let mut profile_info = base.video_codec_operation($operation).push(&mut profile);
                 if rgb_caps.is_some() {
@@ -183,12 +237,16 @@ impl VideoContext {
                 match query_video_capabilities(self, &profile_info, &mut caps) {
                     vk::Result::SUCCESS => {
                         let max_active = caps.max_active_reference_pictures;
-                        let max_coded_extent = caps.max_coded_extent;
                         let vendor_id = self.device_properties().vendor_id;
+                        let dimensions = EncodeDimensions {
+                            min: least_frame(codec, vendor_id, caps.min_coded_extent),
+                            max: caps.max_coded_extent.into(),
+                            step: $step(&codec_caps),
+                        };
                         let caps = ProfileCaps {
                             b_frames: $b_frames(vendor_id, &codec_caps, max_active),
                             max_quality_levels: encode_caps.max_quality_levels,
-                            max_coded_extent,
+                            dimensions,
                         };
                         Ok(then(&profile_info, caps))
                     }
@@ -203,7 +261,8 @@ impl VideoContext {
                 vk::VideoEncodeH264ProfileInfoKHR::default()
                     .std_profile_idc(h264_profile_idc(chroma_format)),
                 vk::VideoEncodeH264CapabilitiesKHR::default(),
-                h264_support
+                h264_support,
+                any_size
             ),
             Codec::H265 => {
                 let profile_idc = h265_profile_idc(chroma_format, bit_depth)
@@ -212,14 +271,16 @@ impl VideoContext {
                     vk::VideoCodecOperationFlagsKHR::ENCODE_H265,
                     vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(profile_idc),
                     vk::VideoEncodeH265CapabilitiesKHR::default(),
-                    h265_support
+                    h265_support,
+                    any_size
                 )
             }
             Codec::AV1 => query!(
                 vk::VideoCodecOperationFlagsKHR::ENCODE_AV1,
                 vk::VideoEncodeAV1ProfileInfoKHR::default().std_profile(av1_profile(chroma_format)),
                 vk::VideoEncodeAV1CapabilitiesKHR::default(),
-                av1_support
+                av1_support,
+                av1_step
             ),
             Codec::VP9 => Err(ProfileQueryError::NoProfile),
         }
@@ -250,6 +311,36 @@ pub(crate) fn report<R>(what: &str, result: Result<R, ProfileQueryError>) -> Opt
         Err(ProfileQueryError::Query(err)) => {
             warn!("Failed to query {what} capabilities: {err:?}");
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_that_nothing_can_crop_has_a_least_size() {
+        let extent = vk::Extent2D {
+            width: 160,
+            height: 64,
+        };
+        let any = Dimensions {
+            width: 1,
+            height: 1,
+        };
+        for (codec, vendor, least) in [
+            (Codec::AV1, 0x10de, extent.into()),
+            (Codec::AV1, 0x1002, extent.into()),
+            (Codec::H264, 0x10de, extent.into()),
+            (Codec::H264, 0x1002, any),
+            (Codec::H265, 0x10de, any),
+        ] {
+            assert_eq!(
+                least_frame(codec, vendor, extent),
+                least,
+                "{codec:?} {vendor:x}"
+            );
         }
     }
 }

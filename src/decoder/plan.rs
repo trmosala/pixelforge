@@ -104,6 +104,7 @@ struct Caps {
     min_bitstream_buffer_offset_alignment: u64,
     min_bitstream_buffer_size_alignment: u64,
     picture_access_granularity: vk::Extent2D,
+    min_coded_extent: vk::Extent2D,
     max_coded_extent: vk::Extent2D,
     max_dpb_slots: u32,
     max_active_reference_pictures: u32,
@@ -140,6 +141,7 @@ impl DecoderCommon {
                 min_bitstream_buffer_offset_alignment: chain.min_bitstream_buffer_offset_alignment,
                 min_bitstream_buffer_size_alignment: chain.min_bitstream_buffer_size_alignment,
                 picture_access_granularity: chain.picture_access_granularity,
+                min_coded_extent: chain.min_coded_extent,
                 max_coded_extent: chain.max_coded_extent,
                 max_dpb_slots: chain.max_dpb_slots,
                 max_active_reference_pictures: chain.max_active_reference_pictures,
@@ -156,6 +158,22 @@ impl DecoderCommon {
             return Err(PixelForgeError::InvalidInput(format!(
                 "{codec} decode: stream is {}x{}, device maximum is {}x{}",
                 coded_width, coded_height, max_extent.width, max_extent.height
+            )));
+        }
+
+        // The stream is sound and a processor decodes it, so this is what the
+        // device lacks.
+        let min_extent = caps.min_coded_extent;
+        if coded_width < min_extent.width || coded_height < min_extent.height {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "{codec} decode: stream is {}x{}, device minimum is {}x{}",
+                coded_width, coded_height, min_extent.width, min_extent.height
+            )));
+        }
+        let vendor_id = self.context.device_properties().vendor_id;
+        if codec == "H.264" && nvidia_fails_on_small_h264(vendor_id, coded_width, coded_height) {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "{codec} decode: the driver fails on streams of {coded_width}x{coded_height}"
             )));
         }
 
@@ -280,6 +298,17 @@ impl DecoderCommon {
     }
 }
 
+/// Whether NVIDIA's driver fails on an H.264 stream of this coded size, though
+/// its capabilities allow it.
+///
+/// 620.85.02 refuses pictures of small streams whose width is a power of two in
+/// `vkEndCommandBuffer`, with `INVALID_VIDEO_STD_PARAMETERS`, whoever encoded
+/// them. A few that this refuses as well do decode, such as 64x80 and 128x96.
+fn nvidia_fails_on_small_h264(vendor_id: u32, width: u32, height: u32) -> bool {
+    const NVIDIA: u32 = 0x10de;
+    vendor_id == NVIDIA && width.is_power_of_two() && width * height <= 32_768
+}
+
 /// Query decode capabilities for a profile.
 ///
 /// `caps` is supplied by the caller already chained with the codec-specific
@@ -386,6 +415,63 @@ fn choose_picture_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_h264_sizes_that_nvidia_fails_on_are_refused() {
+        // Files by x264, played on an RTX 4080 SUPER with 620.85.02.
+        let failed = [
+            (64, 32),
+            (64, 48),
+            (64, 64),
+            (64, 112),
+            (64, 128),
+            (64, 256),
+            (128, 48),
+            (128, 64),
+            (128, 112),
+            (128, 128),
+            (256, 16),
+            (256, 32),
+            (256, 48),
+            (256, 64),
+            (256, 112),
+            (256, 128),
+            (512, 64),
+        ];
+        let played = [
+            (48, 48),
+            (48, 64),
+            (48, 128),
+            (80, 48),
+            (80, 64),
+            (96, 48),
+            (96, 64),
+            (112, 48),
+            (320, 64),
+            (1280, 64),
+            (1024, 64),
+            (256, 144),
+            (256, 240),
+            (256, 256),
+            (512, 128),
+            (512, 256),
+            (1024, 576),
+            (2048, 1024),
+        ];
+        for (width, height) in failed {
+            assert!(
+                nvidia_fails_on_small_h264(0x10de, width, height),
+                "{width}x{height}"
+            );
+            assert!(!nvidia_fails_on_small_h264(0x1002, width, height));
+        }
+        for (width, height) in played {
+            assert!(
+                !nvidia_fails_on_small_h264(0x10de, width, height),
+                "{width}x{height}"
+            );
+        }
+    }
 
     const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
     const P010: vk::Format = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;

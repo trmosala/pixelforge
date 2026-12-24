@@ -8,7 +8,6 @@ use crate::encoder::codec::{
 use crate::encoder::profile::EncodeProfile;
 use crate::encoder::profile::h264_profile_idc;
 use crate::encoder::references::ReferenceSet;
-use crate::encoder::resources::MIN_BITSTREAM_BUFFER_SIZE;
 use crate::encoder::rgb::RgbConversionCaps;
 use crate::error::Result;
 use crate::vulkan::VideoContext;
@@ -56,10 +55,6 @@ impl H264 {
         let preferred_entropy_cabac =
             query_preferred_entropy_cabac(&context, profile_info, config.quality_level);
 
-        // Scale the bitstream buffer by resolution so a single frame can't overflow (matches AV1).
-        let bitstream_buffer_size = MIN_BITSTREAM_BUFFER_SIZE
-            .max(config.dimensions.width as usize * config.dimensions.height as usize);
-
         let init = build_encoder_common(CommonInitRequest {
             context: &context,
             config: &config,
@@ -69,7 +64,6 @@ impl H264 {
             align_unit: MB_SIZE,
             max_reference_window: 32,
             max_frame_references: h264_caps.max_p_picture_l0_reference_count as usize,
-            bitstream_buffer_size,
             allow_layered_dpb: true,
             rgb_caps,
             b_frame_support: crate::encoder::bframes::h264_support(

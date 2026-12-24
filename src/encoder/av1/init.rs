@@ -1,4 +1,4 @@
-use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE, SUPERBLOCK_SIZE};
+use super::{Av1, SUPERBLOCK_SIZE};
 use crate::encoder::references::ReferenceSet;
 
 use crate::converter::RgbFormat;
@@ -28,9 +28,6 @@ impl Av1 {
 
         let profile = EncodeProfile::new(&config, rgb_input.is_some())?;
         let profile_info = profile.info();
-
-        let bitstream_buffer_size = MIN_BITSTREAM_BUFFER_SIZE
-            .max(config.dimensions.width as usize * config.dimensions.height as usize);
 
         // Query device capabilities with the AV1-specific capability struct
         // chained in (required by the driver).
@@ -64,7 +61,6 @@ impl Av1 {
             // at most this many references, and only names in the mask.
             max_frame_references: (av1_caps.max_single_reference_count as usize)
                 .min(av1_caps.single_reference_name_mask.count_ones() as usize),
-            bitstream_buffer_size,
             // Allow the shared infrastructure to fall back to a layered DPB
             // when the driver does not support separate reference images
             // (required for AMD RADV).

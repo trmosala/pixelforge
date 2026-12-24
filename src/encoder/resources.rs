@@ -1,5 +1,5 @@
 use crate::encoder::input::SourceOwnership;
-use crate::encoder::{BitDepth, ChromaFormat};
+use crate::encoder::{BitDepth, ChromaFormat, Dimensions, EncodeConfig};
 use crate::error::{PixelForgeError, Result};
 use crate::vulkan::VideoContext;
 use ash::vk::TaggedStructure;
@@ -83,8 +83,29 @@ pub(crate) fn create_image(
     create_video_image(context, &dpb_params, profile_info)
 }
 
-/// Minimum bitstream buffer size.
-pub(crate) const MIN_BITSTREAM_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+/// The bitstream buffer of one frame, in steps of the device's `alignment`.
+///
+/// A picture that cannot be compressed takes more than its raw size: up to 5/3
+/// of it by H.265's limit on a coding tree unit, which is the loosest that
+/// H.264 and H.265 have. AV1 has none.
+pub(crate) fn bitstream_buffer_size(config: &EncodeConfig, alignment: u64) -> usize {
+    const MIN_SIZE: usize = 2 * 1024 * 1024;
+    let Dimensions { width, height } = config.dimensions;
+    let samples_of_two_pixels = match config.chroma_format {
+        ChromaFormat::Yuv420 => 3,
+        ChromaFormat::Yuv422 => 4,
+        ChromaFormat::Yuv444 => 6,
+    };
+    let bits = match config.bit_depth {
+        BitDepth::Eight => 8,
+        BitDepth::Ten => 10,
+        BitDepth::Twelve => 12,
+    };
+    let raw = width as usize * height as usize * samples_of_two_pixels / 2 * bits / 8;
+    MIN_SIZE
+        .max(raw * 5 / 3)
+        .next_multiple_of(alignment.max(1) as usize)
+}
 
 pub(crate) fn create_encode_feedback_query_pool(
     context: &VideoContext,
@@ -1163,6 +1184,18 @@ mod tests {
         let max = (1u64 << 36) - 1;
         assert_eq!(timestamp_delta_ns([max - 9, 10], 1.0, 36), 20);
         assert_eq!(timestamp_delta_ns([u64::MAX - 9, 10], 1.0, 64), 20);
+    }
+
+    #[test]
+    fn a_bitstream_buffer_holds_a_frame_of_noise_in_whole_steps() {
+        let size = |width, height, depth| {
+            let config = EncodeConfig::h265(width, height).with_bit_depth(depth);
+            bitstream_buffer_size(&config, 256)
+        };
+        assert_eq!(size(64, 64, BitDepth::Eight), 2 << 20);
+        // 1998 * 1081 * 3 / 2 bytes, and 5 / 3 of them: 5,399,595.
+        assert_eq!(size(1998, 1081, BitDepth::Eight), 5_399_808);
+        assert_eq!(size(4096, 2160, BitDepth::Ten), 27_648_000);
     }
 
     #[test]
