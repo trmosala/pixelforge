@@ -170,12 +170,6 @@ impl DecoderCommon {
                 coded_width, coded_height, min_extent.width, min_extent.height
             )));
         }
-        let vendor_id = self.context.device_properties().vendor_id;
-        if codec == "H.264" && nvidia_fails_on_small_h264(vendor_id, coded_width, coded_height) {
-            return Err(PixelForgeError::NoSuitableDevice(format!(
-                "{codec} decode: the driver fails on streams of {coded_width}x{coded_height}"
-            )));
-        }
 
         let coincide =
             decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
@@ -191,12 +185,22 @@ impl DecoderCommon {
         // display order, and `output_depth` for frames the caller is holding.
         // The device caps bound the total.
         let required = (needs.references + 1).max(2);
-        let slot_limit = caps.max_dpb_slots.min(needs.slot_limit);
+        let mut slot_limit = caps.max_dpb_slots.min(needs.slot_limit);
         if required > slot_limit {
             return Err(PixelForgeError::InvalidInput(format!(
                 "{codec} decode: stream needs {} DPB slots, device supports {}",
                 required, caps.max_dpb_slots
             )));
+        }
+        let vendor_id = self.context.device_properties().vendor_id;
+        if codec == "H.264" && nvidia_has_four_h264_slots(vendor_id, coded_width, coded_height) {
+            slot_limit = slot_limit.min(4);
+            if required > slot_limit {
+                return Err(PixelForgeError::NoSuitableDevice(format!(
+                    "{codec} decode: a stream of {coded_width}x{coded_height} needs {required} \
+                     DPB slots, and the driver fails beyond {slot_limit}"
+                )));
+            }
         }
         // Spare slots only buy something when pictures can be pinned. Without
         // that they are handed out as copies, which needs no DPB slot at all,
@@ -298,15 +302,18 @@ impl DecoderCommon {
     }
 }
 
-/// Whether NVIDIA's driver fails on an H.264 stream of this coded size, though
-/// its capabilities allow it.
+/// Whether NVIDIA's driver has only four DPB slots for H.264 pictures of this
+/// coded size, though its capabilities say more.
 ///
-/// 620.85.02 refuses pictures of small streams whose width is a power of two in
-/// `vkEndCommandBuffer`, with `INVALID_VIDEO_STD_PARAMETERS`, whoever encoded
-/// them. A few that this refuses as well do decode, such as 64x80 and 128x96.
-fn nvidia_fails_on_small_h264(vendor_id: u32, width: u32, height: u32) -> bool {
+/// 620.85.02 fails in `vkEndCommandBuffer`, with `INVALID_VIDEO_STD_PARAMETERS`,
+/// on the first picture that goes into a fifth, whoever encoded the stream.
+fn nvidia_has_four_h264_slots(vendor_id: u32, width: u32, height: u32) -> bool {
     const NVIDIA: u32 = 0x10de;
-    vendor_id == NVIDIA && width.is_power_of_two() && width * height <= 32_768
+    let height = align_up(height, 32);
+    vendor_id == NVIDIA
+        && width.is_power_of_two()
+        && height.is_power_of_two()
+        && width * height <= 32_768
 }
 
 /// Query decode capabilities for a profile.
@@ -417,8 +424,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_h264_sizes_that_nvidia_fails_on_are_refused() {
-        // Files by x264, played on an RTX 4080 SUPER with 620.85.02.
+    fn small_h264_pictures_have_four_slots_on_nvidia() {
+        // Streams by x264 with five and with fifteen slots, on an RTX 4080 SUPER
+        // with 620.85.02.
         let failed = [
             (64, 32),
             (64, 48),
@@ -439,6 +447,10 @@ mod tests {
             (512, 64),
         ];
         let played = [
+            (64, 80),
+            (64, 96),
+            (128, 96),
+            (128, 160),
             (48, 48),
             (48, 64),
             (48, 128),
@@ -460,14 +472,14 @@ mod tests {
         ];
         for (width, height) in failed {
             assert!(
-                nvidia_fails_on_small_h264(0x10de, width, height),
+                nvidia_has_four_h264_slots(0x10de, width, height),
                 "{width}x{height}"
             );
-            assert!(!nvidia_fails_on_small_h264(0x1002, width, height));
+            assert!(!nvidia_has_four_h264_slots(0x1002, width, height));
         }
         for (width, height) in played {
             assert!(
-                !nvidia_fails_on_small_h264(0x10de, width, height),
+                !nvidia_has_four_h264_slots(0x10de, width, height),
                 "{width}x{height}"
             );
         }

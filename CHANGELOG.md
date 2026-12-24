@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- NVIDIA 620.85.02 fails on small H.264 streams whose width is a power of two, such as 64x64 and 256x128, in `vkEndCommandBuffer`. Up to 32768 luma samples such a stream returns `NoSuitableDevice` when its session is planned, so that a caller can decode it on the processor.
+- Small H.264 streams whose sides are powers of two, such as 128x128 and 256x64, use four DPB slots on NVIDIA. 620.85.02 fails in `vkEndCommandBuffer` on the first picture in a fifth. A stream that needs more returns `NoSuitableDevice` when its session is planned, so that a caller can decode it on the processor.
 - A stream smaller than the device decodes returns `NoSuitableDevice` before a session is made. NVIDIA failed in `vkCreateVideoSessionKHR` with `INITIALIZATION_FAILED`, for a 130x34 H.265 stream.
 - An encoder's bitstream buffer holds a frame that cannot be compressed. Noise at a low QP ended in `BufferOverflow`: 1080p H.264 at QP 18 took 2.4 MB of the 2 MiB there were. Its size is a multiple of `minBitstreamBufferSizeAlignment`, which it was not above two million pixels.
 - An AV1 frame, and on NVIDIA an H.264 frame, below the device's least coded extent is refused with `InvalidInput`. The first failed in `vkEndCommandBuffer`, and the second lost the device (NVIDIA 620.85.02). H.265 frames are still padded and cropped.
